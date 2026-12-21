@@ -136,7 +136,7 @@ fn read_weights(count: usize) -> Result<Vec<f32>> {
         std::slice::from_raw_parts_mut(weights.as_mut_ptr().cast(), size_of_val(weights.as_slice()))
     };
     #[cfg(noisetrim_external_models)]
-    let compressed = super::super::open_model_resource("dpdfnet2-weights.f32.gz")?;
+    let compressed = super::super::open_model_resource("dpdfnet-weights.f32.gz")?;
     #[cfg(not(noisetrim_external_models))]
     let compressed = include_bytes!("native/weights.f32.gz").as_slice();
     let mut decoder = GzDecoder::new(compressed);

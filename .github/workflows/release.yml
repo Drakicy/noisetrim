@@ -149,6 +149,9 @@ jobs:
           cd dist
           sha256sum --check "$linux.sha256" "$windows.sha256"
           unzip -t "$windows"
+          unzip -Z1 "$windows" | LC_ALL=C sort | diff -u <(printf '%s\n' \
+            LICENSES.txt noisetrim.exe resources/dpdfnet-weights.f32.gz \
+            resources/dpdfnet.onnx resources/localvqe-weights.f32) -
           binary=$(mktemp)
           notes=$(mktemp)
           trap 'rm -f -- "$binary" "$notes"' EXIT

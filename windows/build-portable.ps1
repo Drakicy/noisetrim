@@ -17,6 +17,7 @@ function Invoke-Cargo {
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $previousRustFlags = $env:RUSTFLAGS
 $previousExternalModels = $env:NOISETRIM_EXTERNAL_MODELS
+$staging = $null
 if ($Binary) {
     $Binary = (Resolve-Path -LiteralPath $Binary).Path
 }
@@ -29,8 +30,24 @@ try {
     }
     $version = $Matches[1]
     New-Item -ItemType Directory -Force 'dist' | Out-Null
+    $staging = Join-Path $repo "dist/.package-$([Guid]::NewGuid())"
+    New-Item -ItemType Directory $staging | Out-Null
+    $dependencyNotices = Join-Path $staging 'dependency-notices.txt'
+    $licenseBundle = Join-Path $staging 'LICENSES.txt'
     Invoke-Cargo @('about', 'generate', '--fail', '--locked', '--target', $Target,
-        '-o', 'dist/THIRD-PARTY-NOTICES.txt', 'scripts/notices.hbs')
+        '-o', $dependencyNotices, 'scripts/notices.hbs')
+    $notices = [ordered]@{
+        'NoiseTrim license' = 'LICENSE'
+        'DPDFNet license' = 'src/dsp/dpdfnet/LICENSE-Apache'
+        'DPDFNet source' = 'src/dsp/dpdfnet/SOURCE.md'
+        'LocalVQE license' = 'src/dsp/localvqe/LICENSE-Apache'
+        'LocalVQE source' = 'src/dsp/localvqe/SOURCE.md'
+        'Dependency licenses' = $dependencyNotices
+    }
+    $sections = foreach ($notice in $notices.GetEnumerator()) {
+        "$($notice.Key)`n`n$(Get-Content -Raw -LiteralPath $notice.Value)"
+    }
+    [IO.File]::WriteAllText($licenseBundle, ($sections -join "`n`n"))
 
     if (!$Binary) {
         $env:NOISETRIM_EXTERNAL_MODELS = '1'
@@ -43,38 +60,30 @@ try {
 
     $files = [ordered]@{
         'noisetrim.exe' = $Binary
-        "resources/$version/dpdfnet2_48khz_hr.onnx" = 'src/dsp/dpdfnet/dpdfnet2_48khz_hr.onnx'
-        "resources/$version/dpdfnet2-weights.f32.gz" = 'src/dsp/dpdfnet/native/weights.f32.gz'
-        "resources/$version/localvqe-v1.4-aec-2.7k.f32" = 'src/dsp/localvqe/weights.f32'
-        "resources/$version/NoiseTrim-MIT.txt" = 'LICENSE'
-        "resources/$version/DPDFNet-Apache-2.0.txt" = 'src/dsp/dpdfnet/LICENSE-Apache'
-        "resources/$version/DPDFNet-source.md" = 'src/dsp/dpdfnet/SOURCE.md'
-        "resources/$version/LocalVQE-Apache-2.0.txt" = 'src/dsp/localvqe/LICENSE-Apache'
-        "resources/$version/LocalVQE-source.md" = 'src/dsp/localvqe/SOURCE.md'
-        "resources/$version/THIRD-PARTY-NOTICES.txt" = 'dist/THIRD-PARTY-NOTICES.txt'
+        'resources/dpdfnet.onnx' = 'src/dsp/dpdfnet/dpdfnet2_48khz_hr.onnx'
+        'resources/dpdfnet-weights.f32.gz' = 'src/dsp/dpdfnet/native/weights.f32.gz'
+        'resources/localvqe-weights.f32' = 'src/dsp/localvqe/weights.f32'
+        'LICENSES.txt' = $licenseBundle
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $repo "dist/noisetrim-$version-windows-x64.zip"
-    $temporary = "$zip.$([Guid]::NewGuid()).tmp"
+    $temporary = Join-Path $staging 'package.zip'
+    $archive = [System.IO.Compression.ZipFile]::Open($temporary, 'Create')
     try {
-        $archive = [System.IO.Compression.ZipFile]::Open($temporary, 'Create')
-        try {
-            foreach ($entry in $files.GetEnumerator()) {
-                $source = (Resolve-Path -LiteralPath $entry.Value).Path
-                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                    $archive, $source, $entry.Key, 'Optimal') | Out-Null
-            }
-        } finally {
-            $archive.Dispose()
+        foreach ($entry in $files.GetEnumerator()) {
+            $source = (Resolve-Path -LiteralPath $entry.Value).Path
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $source, $entry.Key, 'Optimal') | Out-Null
         }
-        Move-Item -LiteralPath $temporary -Destination $zip -Force
     } finally {
-        if (Test-Path -LiteralPath $temporary) {
-            Remove-Item -LiteralPath $temporary
-        }
+        $archive.Dispose()
     }
+    Move-Item -LiteralPath $temporary -Destination $zip -Force
     Get-Item -LiteralPath $zip
 } finally {
+    if ($staging) {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $env:RUSTFLAGS = $previousRustFlags
     $env:NOISETRIM_EXTERNAL_MODELS = $previousExternalModels
     Pop-Location

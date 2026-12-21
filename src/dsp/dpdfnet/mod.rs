@@ -24,7 +24,7 @@ const POWER_DECAY_PER_HOP: f32 = 0.986_28; // 6 dB/s at 100 hops/s
 
 fn onnx_model() -> Result<impl Read> {
     #[cfg(noisetrim_external_models)]
-    return super::open_model_resource("dpdfnet2_48khz_hr.onnx");
+    return super::open_model_resource("dpdfnet.onnx");
     #[cfg(not(noisetrim_external_models))]
     Ok(include_bytes!("dpdfnet2_48khz_hr.onnx").as_slice())
 }

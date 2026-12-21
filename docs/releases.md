@@ -9,10 +9,10 @@ The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It n
 Download the archive and checksum from the corresponding GitHub release. Run these commands in the directory containing both downloads.
 
 ```bash
-sha256sum -c noisetrim-1.3.0-linux-x86_64.tar.gz.sha256
-tar -xzf noisetrim-1.3.0-linux-x86_64.tar.gz
+sha256sum -c noisetrim-1.3.1-linux-x86_64.tar.gz.sha256
+tar -xzf noisetrim-1.3.1-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local"
-cp -a noisetrim-1.3.0-linux-x86_64/. "$HOME/.local/"
+cp -a noisetrim-1.3.1-linux-x86_64/. "$HOME/.local/"
 "$HOME/.local/bin/noisetrim"
 ```
 
@@ -35,7 +35,7 @@ Extract the Windows x64 ZIP into a writable folder and run `noisetrim.exe`. It t
 
 The release workflow runs the Windows test suite from the extracted ZIP. For a live routing check, choose a virtual audio cable's playback device in NoiseTrim and record from the paired recording device. Keep the `-windows-x64.zip` suffix so NoiseTrim recognizes the update.
 
-To build locally, use an x64 Developer PowerShell with the Windows SDK, Rust with the `x86_64-pc-windows-msvc` target, and `cargo-about` 0.9.3 installed with the `cli` feature. The build writes a ZIP to `dist` containing the executable, DPDFNet and LocalVQE weights, and license notices. The executable statically links the C runtime.
+To build locally, use an x64 Developer PowerShell with the Windows SDK, Rust with the `x86_64-pc-windows-msvc` target, and `cargo-about` 0.9.3 installed with the `cli` feature. The ZIP in `dist` contains `noisetrim.exe`, `LICENSES.txt`, and the three model files at fixed paths under `resources`. The executable statically links the C runtime.
 
 ```powershell
 windows/build-portable.ps1
@@ -45,4 +45,4 @@ windows/build-portable.ps1
 
 The build workflows use GitHub-hosted runners and GitHub’s built-in workflow token. GitHub Actions sets `GITHUB_REPOSITORY` to the repository that builds the app. NoiseTrim uses that repository for update checks and downloads. For local builds it defaults to `Drakicy/NoiseTrim`. Set `GITHUB_REPOSITORY` to `OWNER/REPOSITORY` before building locally for a different repository.
 
-**Update now** uses the release archive and the matching `.sha256` asset. Publish both assets together for each platform. Windows updates install the new version's resources and replace the executable in place. The settings file stays in the installation folder. Older standalone Windows builds recognize only executable downloads. Install the first ZIP release manually to switch future updates to the ZIP. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install a build from that repository manually once to switch future update checks to it.
+**Update now** uses the release archive and the matching `.sha256` asset. Publish both assets together for each platform. Windows updates replace the executable and its resources after the previous instance exits. The settings file stays in the installation folder. Install the first ZIP with the flat `resources` layout manually if upgrading from a standalone executable or v1.3.0. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install a build from that repository manually once to switch future update checks to it.

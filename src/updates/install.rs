@@ -21,7 +21,10 @@ const HELPER: &str = if cfg!(windows) {
     "helper"
 };
 const REPLACEMENT: &str = "replacement";
+pub(super) const PACKAGE: &str = "package";
 const RESOURCES: &str = "resources";
+const LICENSES: &str = "LICENSES.txt";
+const PREVIOUS: &str = "previous";
 const APPLY: &str = "--apply-noisetrim-update";
 const CLEANUP: &str = "--finish-noisetrim-update";
 pub(super) const ERROR_ENV: &str = "NOISETRIM_UPDATE_ERROR";
@@ -32,7 +35,6 @@ static HANDOFF: OnceLock<ChildStdin> = OnceLock::new();
 pub(super) struct Prepared {
     directory: TempDir,
     target: PathBuf,
-    resource_version: Option<semver::Version>,
 }
 
 impl Prepared {
@@ -51,11 +53,7 @@ impl Prepared {
                 parent.display()
             )
         })?;
-        Ok(Self {
-            directory,
-            target,
-            resource_version: None,
-        })
+        Ok(Self { directory, target })
     }
 
     pub(super) fn directory(&self) -> &Path {
@@ -87,34 +85,10 @@ impl Prepared {
         Ok(())
     }
 
-    pub(super) fn stage_resources(&mut self, version: &semver::Version) -> Result<PathBuf> {
-        let directory = self.directory().join(RESOURCES);
-        fs::create_dir(&directory)?;
-        self.resource_version = Some(version.clone());
+    pub(super) fn stage_package(&self) -> Result<PathBuf> {
+        let directory = self.directory().join(PACKAGE);
+        fs::create_dir_all(directory.join(RESOURCES))?;
         Ok(directory)
-    }
-
-    pub(super) fn publish_resources(&self) -> Result<()> {
-        let Some(version) = &self.resource_version else {
-            return Ok(());
-        };
-        let directory = self.directory().join(RESOURCES);
-        let destination = self
-            .target
-            .parent()
-            .context("Find the installation folder")?
-            .join(RESOURCES)
-            .join(version.to_string());
-        fs::create_dir_all(&destination)?;
-        // The running executable still uses its own version's directory.
-        // Install every new resource before starting the executable handoff.
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            replace(&entry.path(), &destination.join(entry.file_name()))
-                .context("Install the new NoiseTrim resources")?;
-        }
-        fs::remove_dir(directory)?;
-        Ok(())
     }
 
     pub(super) fn start(self) -> Result<()> {
@@ -191,6 +165,14 @@ fn apply(helper: &Path, target: &Path) -> Result<()> {
             .open(lock_dir.join("update.lock"))?;
         lock.lock()?;
         verify_target(helper, target)?;
+        if directory.join(PACKAGE).try_exists()? {
+            let instance =
+                crate::claim_instance(&lock_dir)?.context("NoiseTrim is already running")?;
+            return install_package(directory, target, || {
+                drop(instance);
+                launch(target, directory, None)
+            });
+        }
         replace(&replacement, target).context("Replace the installed executable")?;
         if let Err(error) = launch(target, directory, None) {
             fs::copy(helper, &replacement).context("Stage the previous executable")?;
@@ -205,6 +187,113 @@ fn apply(helper: &Path, target: &Path) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+// Flat resource paths are shared by both executables. Swap the package only
+// after the previous instance exits, and restore the whole set on failure.
+pub(super) fn install_package(
+    directory: &Path,
+    target: &Path,
+    restart: impl FnOnce() -> io::Result<()>,
+) -> Result<()> {
+    let dest = target.parent().context("Find the installation folder")?;
+    let package = directory.join(PACKAGE);
+    let backup = directory.join(PREVIOUS);
+    fs::create_dir(&backup)?;
+    let mut files = [
+        (
+            package.join(RESOURCES),
+            dest.join(RESOURCES),
+            RESOURCES,
+            false,
+        ),
+        (package.join(LICENSES), dest.join(LICENSES), LICENSES, true),
+        (
+            directory.join(REPLACEMENT),
+            target.to_owned(),
+            REPLACEMENT,
+            true,
+        ),
+    ]
+    .map(
+        |(incoming, installed, name, replace_in_place)| PackageFile {
+            incoming,
+            installed,
+            backup: backup.join(name),
+            replace_in_place,
+            moved_previous: false,
+            installed_new: false,
+        },
+    );
+
+    let result = (|| -> Result<()> {
+        for file in &mut files {
+            file.install()
+                .with_context(|| format!("Install {}", file.installed.display()))?;
+        }
+        restart().context("Start the updated app")
+    })();
+
+    if let Err(error) = result {
+        let mut recovery_error = None;
+        for file in files.iter().rev() {
+            if let Err(recovery) = file.restore() {
+                recovery_error.get_or_insert(recovery);
+            }
+        }
+        if let Some(recovery) = recovery_error {
+            return Err(error.context(format!(
+                "Could not restore the previous package ({recovery}). Backup: {}",
+                backup.display()
+            )));
+        }
+        return Err(error);
+    }
+
+    let _ = fs::remove_dir_all(backup);
+    Ok(())
+}
+
+struct PackageFile {
+    incoming: PathBuf,
+    installed: PathBuf,
+    backup: PathBuf,
+    replace_in_place: bool,
+    moved_previous: bool,
+    installed_new: bool,
+}
+
+impl PackageFile {
+    fn install(&mut self) -> io::Result<()> {
+        if self.installed.try_exists()? {
+            if self.replace_in_place {
+                fs::copy(&self.installed, &self.backup)?;
+            } else {
+                replace(&self.installed, &self.backup)?;
+            }
+            self.moved_previous = true;
+        }
+        replace(&self.incoming, &self.installed)?;
+        self.installed_new = true;
+        Ok(())
+    }
+
+    fn restore(&self) -> io::Result<()> {
+        if self.replace_in_place && self.moved_previous {
+            return if self.installed_new {
+                replace(&self.backup, &self.installed)
+            } else {
+                fs::remove_file(&self.backup)
+            };
+        }
+        if self.installed_new {
+            replace(&self.installed, &self.incoming)?;
+        }
+        if self.moved_previous {
+            replace(&self.backup, &self.installed)?;
+        }
+        Ok(())
+    }
 }
 
 fn verify_target(helper: &Path, target: &Path) -> Result<()> {
@@ -240,6 +329,16 @@ fn launch(target: &Path, directory: &Path, error: Option<&str>) -> io::Result<()
 
 fn clean_up(directory: &Path) {
     for _ in 0..30 {
+        // An incomplete rollback leaves its backup available for recovery.
+        match fs::remove_dir(directory.join(PREVIOUS)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
+        let _ = fs::remove_dir_all(directory.join(PACKAGE));
         let _ = fs::remove_file(directory.join(REPLACEMENT));
         let _ = fs::remove_file(directory.join(HELPER));
         match fs::remove_dir(directory) {
@@ -247,5 +346,34 @@ fn clean_up(directory: &Path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_file_swap_restores_the_original_package() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("noisetrim.exe");
+        let model = directory.path().join(RESOURCES).join("dpdfnet.onnx");
+        let licenses = directory.path().join(LICENSES);
+        fs::create_dir(model.parent().unwrap())?;
+        fs::write(&target, b"old executable")?;
+        fs::write(&model, b"old model")?;
+        fs::write(&licenses, b"old licenses")?;
+
+        let prepared = Prepared::new(target.clone())?;
+        let package = prepared.stage_package()?;
+        fs::write(package.join(RESOURCES).join("dpdfnet.onnx"), b"new model")?;
+        // A missing staged license makes installation fail after moving the models.
+        install_package(prepared.directory(), &target, || panic!("restart called"))
+            .expect_err("the package is incomplete");
+
+        assert_eq!(fs::read(target)?, b"old executable");
+        assert_eq!(fs::read(model)?, b"old model");
+        assert_eq!(fs::read(licenses)?, b"old licenses");
+        Ok(())
     }
 }

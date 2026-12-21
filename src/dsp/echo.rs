@@ -152,7 +152,7 @@ impl Drop for EchoCancellation {
 
 fn load_weights() -> Result<[f32; WEIGHT_COUNT]> {
     #[cfg(noisetrim_external_models)]
-    let bytes = read_packaged_weights(super::open_model_resource("localvqe-v1.4-aec-2.7k.f32")?)?;
+    let bytes = read_packaged_weights(super::open_model_resource("localvqe-weights.f32")?)?;
     #[cfg(not(noisetrim_external_models))]
     let bytes: &[u8; WEIGHT_BYTES] = include_bytes!("localvqe/weights.f32");
 
@@ -194,7 +194,7 @@ mod tests {
     #[cfg(noisetrim_external_models)]
     #[test]
     fn packaged_weights_reject_truncation_and_changed_bytes() -> Result<()> {
-        let file = super::super::open_model_resource("localvqe-v1.4-aec-2.7k.f32")?;
+        let file = super::super::open_model_resource("localvqe-weights.f32")?;
         let mut bytes = read_packaged_weights(file)?;
         assert!(read_packaged_weights(&bytes[..WEIGHT_BYTES - 1]).is_err());
         bytes[0] ^= 1;

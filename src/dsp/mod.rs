@@ -30,7 +30,6 @@ fn open_model_resource(name: &str) -> Result<std::fs::File> {
         .parent()
         .context("Find the NoiseTrim folder")?
         .join("resources")
-        .join(env!("CARGO_PKG_VERSION"))
         .join(name);
     std::fs::File::open(&path).with_context(|| format!("Open model resource {}", path.display()))
 }
