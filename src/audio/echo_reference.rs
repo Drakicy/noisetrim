@@ -8,7 +8,7 @@ use cpal::HostId;
 use super::*;
 use crate::{
     dsp::{
-        Delay, blend,
+        Delay, EchoFrame, blend,
         echo::{AEC_DELAY, EchoCancellation},
     },
     resample::sinc_parameters,
@@ -86,7 +86,7 @@ impl EchoReference {
         self.enabled && self.current.is_some()
     }
 
-    pub(super) fn process(&mut self, mic: &Frame) -> Option<Frame> {
+    pub(super) fn process(&mut self, mic: &Frame) -> Option<EchoFrame> {
         let processor = self.processor.get_or_insert_with(ReferenceProcessor::new);
         let target_mix = f32::from(self.enabled);
         let delay_mix = self.delay_mix.get_or_insert(target_mix);
@@ -105,7 +105,7 @@ impl EchoReference {
                 None
             }
         };
-        let mut cleaned = processor.process(mic, reference);
+        let mut frame = processor.process(mic, reference);
         if !self.enabled {
             processor.echo = None;
         }
@@ -113,8 +113,10 @@ impl EchoReference {
             self.current = None;
         }
         if self.enabled || *delay_mix > 0.0 {
-            blend(mic, &mut cleaned, delay_mix, target_mix);
-            Some(cleaned)
+            let mut input_mix = *delay_mix;
+            blend(mic, &mut frame.input, &mut input_mix, target_mix);
+            blend(mic, &mut frame.output, delay_mix, target_mix);
+            Some(frame)
         } else {
             None
         }
@@ -206,11 +208,14 @@ impl ReferenceProcessor {
         Ok(())
     }
 
-    fn process(&mut self, mic: &Frame, reference: Option<(Frame, bool)>) -> Frame {
+    fn process(&mut self, mic: &Frame, reference: Option<(Frame, bool)>) -> EchoFrame {
         let delayed = self.microphone.push(*mic);
         let dry = self.dry.push(delayed);
         let Some(echo) = &mut self.echo else {
-            return dry;
+            return EchoFrame {
+                input: dry,
+                output: dry,
+            };
         };
 
         // Preserve the echo tail during callback gaps. After detach, give
@@ -230,7 +235,7 @@ impl ReferenceProcessor {
         } else {
             echo.process(&render, &delayed)
         };
-        match processed {
+        let output = match processed {
             Ok(mut cleaned) => {
                 blend(&dry, &mut cleaned, &mut self.echo_mix, f32::from(apply_aec));
                 cleaned
@@ -241,7 +246,8 @@ impl ReferenceProcessor {
                 self.echo_mix = 0.0;
                 dry
             }
-        }
+        };
+        EchoFrame { input: dry, output }
     }
 }
 
@@ -462,7 +468,7 @@ mod tests {
         let mut output = Vec::new();
         for hop in 0..5 {
             let frame = std::array::from_fn(|i| if hop == 1 && i == 31 { 0.3 } else { 0.0 });
-            output.extend(echo.process(&frame).expect("AEC enabled"));
+            output.extend(echo.process(&frame).expect("AEC enabled").output);
         }
         let nonzero: Vec<_> = output
             .iter()
@@ -472,8 +478,9 @@ mod tests {
         assert_eq!(nonzero, [(HOP + 31 + ALIGNMENT_SAMPLES + AEC_DELAY, &0.3)]);
         echo.update(false, None, None, now);
         let leaving = echo.process(&[0.2; HOP]).expect("AEC fade");
-        assert!(leaving[0] < leaving[HOP - 1]);
-        assert_eq!(leaving[HOP - 1], 0.2);
+        assert!(leaving.output[0] < leaving.output[HOP - 1]);
+        assert_eq!(leaving.output[HOP - 1], 0.2);
+        assert_eq!(leaving.input, leaving.output);
         assert!(echo.process(&[0.2; HOP]).is_none());
     }
 
@@ -498,7 +505,13 @@ mod tests {
                 let (processed, _) =
                     actual.process_frame(frame, params, false, |input| echo.process(input))?;
                 let (expected, _) = dry.process_frame(frame, params, false, |input| {
-                    enabled.then(|| alignment.push(*input))
+                    enabled.then(|| {
+                        let delayed = alignment.push(*input);
+                        EchoFrame {
+                            input: delayed,
+                            output: delayed,
+                        }
+                    })
                 })?;
                 assert_eq!(processed, expected);
             }
@@ -526,8 +539,8 @@ mod tests {
                 // Simulate capture without a speaker endpoint.
                 echo.next_check = Some(now + Duration::from_secs(1));
                 echo.update(params.echo_cancel, None, None, now);
-                let (processed, _) =
-                    actual.process_frame(frame, params, false, |input| echo.process(input))?;
+                let (processed, levels) =
+                    actual.process_frame(frame, params, true, |input| echo.process(input))?;
 
                 let expected_input = std::array::from_fn(|i| {
                     let current = frame[i];
@@ -544,6 +557,11 @@ mod tests {
                 });
                 let (crossfaded, _) = expected.process(&expected_input, params)?;
                 assert_eq!(processed, crossfaded, "DPDFNet {denoise}, block {hop}");
+                assert_eq!(
+                    levels.stages[0],
+                    [crate::dsp::rms(&expected_input); 2],
+                    "AEC graph with DPDFNet {denoise}, block {hop}"
+                );
             }
         }
         Ok(())
@@ -581,10 +599,12 @@ mod tests {
                         0.0
                     }
                 });
-                let (frame, _) = pipeline.process_frame(&raw, params, false, |input| {
+                let (frame, levels) = pipeline.process_frame(&raw, params, true, |input| {
                     echo.as_mut()
                         .map(|echo| echo.process(input, Some(([0.0; HOP], false))))
                 })?;
+                let [input_db, output_db] = levels.stages[0];
+                assert_eq!(input_db, output_db, "Silent AEC graph, block {hop}");
                 output.extend(frame);
             }
             assert!(output.iter().all(|sample| sample.is_finite()));
@@ -663,7 +683,9 @@ mod tests {
                 }
             });
             let reference = (2..7).contains(&hop).then_some(([0.0; HOP], hop == 2));
-            output.extend(processor.process(&frame, reference));
+            let frame = processor.process(&frame, reference);
+            assert_eq!(frame.input, frame.output);
+            output.extend(frame.output);
         }
         let mut impulse = 0;
         for (i, sample) in output.iter().enumerate().filter(|&(_, &s)| s != 0.0) {

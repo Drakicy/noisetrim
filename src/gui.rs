@@ -1453,9 +1453,11 @@ fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize, height: f32) {
             Stroke::new(OUTPUT_LINE_WIDTH, OUT),
         ));
     }
-    response.on_hover_text(
-        "Stage input and output levels over the last six seconds, from −60 to 0 dBFS",
-    );
+    response.on_hover_text(if stage == 0 {
+        "Time-aligned levels before and after echo cancellation over the last six seconds, from −60 to 0 dBFS"
+    } else {
+        "Stage input and output levels over the last six seconds, from −60 to 0 dBFS"
+    });
 }
 
 #[cfg(test)]

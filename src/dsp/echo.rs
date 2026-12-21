@@ -189,7 +189,7 @@ mod tests {
     use std::{f64::consts::TAU, io::Cursor};
 
     use super::*;
-    use crate::dsp::{Params, Pipeline, RATE};
+    use crate::dsp::{Delay, EchoFrame, Params, Pipeline, RATE, rms};
 
     #[cfg(noisetrim_external_models)]
     #[test]
@@ -248,13 +248,18 @@ mod tests {
         };
         let mut pipeline = Pipeline::with_denoiser(params, None);
         let mut aec = EchoCancellation::new().unwrap();
+        let mut alignment = Delay::new(AEC_DELAY);
         let mut output = Vec::new();
         for frame in microphone.as_chunks::<HOP>().0 {
-            let (processed, _) = pipeline
-                .process_frame(frame, params, false, |capture| {
-                    Some(aec.process(&[0.0; HOP], capture).unwrap())
+            let (processed, levels) = pipeline
+                .process_frame(frame, params, true, |capture| {
+                    Some(EchoFrame {
+                        input: alignment.push(*capture),
+                        output: aec.process(&[0.0; HOP], capture).unwrap(),
+                    })
                 })
                 .unwrap();
+            assert_eq!(levels.stages[0], [rms(&processed); 2]);
             output.extend(processed);
         }
         let delay = AEC_DELAY;
@@ -340,8 +345,17 @@ mod tests {
         };
         let mut pipeline = Pipeline::with_denoiser(params, None);
         let mut aec = EchoCancellation::new().unwrap();
+        let mut alignment = Delay::new(AEC_DELAY);
         let len = 11 * RATE;
-        let reference: Vec<_> = (0..len).map(|i| far[i % far.len()]).collect();
+        let reference: Vec<_> = (0..len)
+            .map(|i| {
+                if i < 10 * RATE {
+                    far[i % far.len()]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         let voice: Vec<_> = (0..len)
             .map(|i| {
                 i.checked_sub(6 * RATE)
@@ -359,6 +373,7 @@ mod tests {
             .collect();
         let mut capture = Vec::with_capacity(len);
         let mut output = Vec::with_capacity(len);
+        let mut metered_echo_reduction = false;
         for (hop, far) in reference.as_chunks::<HOP>().0.iter().enumerate() {
             let microphone = std::array::from_fn(|i| {
                 let i = hop * HOP + i;
@@ -367,11 +382,28 @@ mod tests {
                 voice[i] + treble[i] + echo
             });
             capture.extend(microphone);
-            let (processed, _) = pipeline
-                .process_frame(&microphone, params, false, |capture| {
-                    Some(aec.process(far, capture).unwrap())
+            // After playback stops, allow both the alignment and the learned echo tail to clear.
+            let after_tail = hop >= 10 * RATE / HOP + 90;
+            let measure = (4 * RATE / HOP..6 * RATE / HOP).contains(&hop) || after_tail;
+            let (processed, levels) = pipeline
+                .process_frame(&microphone, params, measure, |capture| {
+                    Some(EchoFrame {
+                        input: alignment.push(*capture),
+                        output: aec.process(far, capture).unwrap(),
+                    })
                 })
                 .unwrap();
+            if measure {
+                let at = (hop + 1) * HOP - AEC_DELAY;
+                let [input_db, output_db] = levels.stages[0];
+                assert_eq!(input_db, rms(&capture[at - HOP..at]));
+                assert_eq!(output_db, rms(&processed));
+                if after_tail {
+                    assert_eq!(input_db, output_db);
+                } else {
+                    metered_echo_reduction |= input_db - output_db > 8.0;
+                }
+            }
             output.extend(processed);
         }
         let delay = AEC_DELAY;
@@ -394,6 +426,7 @@ mod tests {
             "LocalVQE 2.7K: {echo_loss:.1} dB echo reduction, {voice_gain:+.2} dB speech gain, {treble_gain:+.2} dB at 10 kHz"
         );
         assert!(echo_loss > 8.0);
+        assert!(metered_echo_reduction);
         assert!(voice_gain > -3.0);
         assert!(treble_gain.abs() < 0.1);
     }

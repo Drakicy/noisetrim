@@ -111,6 +111,12 @@ impl Default for Levels {
     }
 }
 
+pub(crate) struct EchoFrame {
+    /// The delay-matched microphone frame before echo subtraction.
+    pub(crate) input: Frame,
+    pub(crate) output: Frame,
+}
+
 pub fn rms(samples: &[f32]) -> f32 {
     db_from_power(mean_power(samples))
 }
@@ -212,7 +218,7 @@ impl Pipeline {
         raw: &Frame,
         params: Params,
         measure: bool,
-        cancel_echo: impl FnOnce(&Frame) -> Option<Frame>,
+        cancel_echo: impl FnOnce(&Frame) -> Option<EchoFrame>,
     ) -> Result<(Frame, Levels)> {
         let params = params.sanitized();
         let mut filtered = *raw;
@@ -226,7 +232,7 @@ impl Pipeline {
         );
 
         let canceled = cancel_echo(&filtered);
-        let cleaned = canceled.as_ref().unwrap_or(&filtered);
+        let cleaned = canceled.as_ref().map_or(&filtered, |frame| &frame.output);
         // Keep recent audio available for the one-hop transition into the delayed path.
         let dry = self.dry_delay.push(*cleaned);
         let mut denoised = dry;
@@ -262,15 +268,15 @@ impl Pipeline {
         let output = self.output_gain.apply(denoised, params.output_gain_db);
 
         let levels = if measure {
-            let echo_input_db = rms(&filtered);
-            let echo_output_db = canceled.as_ref().map_or(echo_input_db, |frame| rms(frame));
+            let echo_levels = if let Some(frame) = &canceled {
+                [rms(&frame.input), rms(&frame.output)]
+            } else {
+                [rms(&filtered); 2]
+            };
             let mut bypass = dry;
             blend(cleaned, &mut bypass, &mut meter_delay_mix, target_delay_mix);
             Levels {
-                stages: [
-                    [echo_input_db, echo_output_db],
-                    [rms(&bypass), rms(&denoised)],
-                ],
+                stages: [echo_levels, [rms(&bypass), rms(&denoised)]],
             }
         } else {
             Levels::default()
@@ -336,7 +342,10 @@ mod tests {
             .process_frame(&raw, params, true, |filtered| {
                 echo_input_db = rms(filtered);
                 expected = filtered.map(|sample| sample * 0.5);
-                Some(expected)
+                Some(EchoFrame {
+                    input: *filtered,
+                    output: expected,
+                })
             })
             .unwrap();
         assert!(echo_input_db < rms(&raw) - 20.0);
