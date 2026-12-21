@@ -1,6 +1,6 @@
 # <img src="assets/noisetrim.png" width="40" height="40" align="absmiddle" alt=""> NoiseTrim
 
-NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and adjustable output gain. Audio processing runs locally, with the model included in the executable.
+NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and adjustable output gain. All audio processing runs locally.
 
 ![NoiseTrim on Linux showing live audio and the processing controls](docs/images/noisetrim.png)
 
@@ -36,9 +36,9 @@ Latency is the measured time from the test input to the NoiseTrim virtual microp
 
 ## Install
 
-Get the Windows executable or Linux archive from [NoiseTrim Releases](https://github.com/Drakicy/NoiseTrim/releases).
+Get the Windows ZIP or Linux archive from [NoiseTrim Releases](https://github.com/Drakicy/NoiseTrim/releases).
 
-- **Windows x64** · Run the portable `.exe` on Windows 10 build 19041 or newer.
+- **Windows x64** · Extract the ZIP into a writable folder and run `noisetrim.exe` on Windows 10 build 19041 or newer. Keep the `resources` folder next to the executable. Settings are saved next to it in `noisetrim.ron`.
 - **Linux x86-64** · Extract the archive and run `bin/noisetrim` from the extracted folder. The package targets glibc 2.39 or newer.
 
 ## Set up your microphone
@@ -85,11 +85,11 @@ flowchart TD
 ```
 
 1. **Rumble filter** applies a second-order Butterworth high-pass filter to the microphone signal with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
-2. **Echo cancellation** uses LocalVQE v1.4-AEC 2.7K to align the speaker reference and estimate echo at 16 kHz. NoiseTrim subtracts that estimate from the time-aligned 48 kHz microphone signal before noise reduction. This preserves the microphone's full bandwidth and limits echo cancellation to frequencies below about 8 kHz. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [LocalVQE](https://github.com/localai-org/LocalVQE)
-3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
+2. **Echo cancellation** runs LocalVQE v1.4-AEC 2.7K directly on the 48 kHz microphone and speaker-reference streams. It subtracts estimated speaker echo across the microphone bandwidth before noise reduction and adds 2 ms of filter buffering. NoiseTrim resamples the speaker reference to track the microphone clock and holds the microphone by 25 ms to keep short echoes causal through callback jitter. This delay stays fixed whenever echo cancellation is on, including before the reference connects and while it is missing. During a callback gap it retains the estimated echo tail. If the device disconnects, it fades to the delay-matched microphone signal before noise reduction. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. **Test** mode bypasses echo cancellation and its delay. In **On** mode, an unavailable reference or a reference pointing to NoiseTrim's own output leaves the microphone on the delay-matched path. The reference stream follows capture and closes when the last listener stops. [LocalVQE](https://github.com/localai-org/LocalVQE)
+3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. Turning noise reduction off or setting Strength to 0 dB bypasses the model and its delay. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
 4. **Output gain** ranges from **−24 to +24 dB**, defaults to **0 dB**, and is saved between launches. The white marker shows rolling RMS after gain and peak protection. The output stage protects against peaks above **−1 dBFS**.
 
-The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds 7.25 ms of processing delay, including resampling and buffering between 8 ms and 10 ms blocks. Output gain and peak protection run on the existing block and add no lookahead. Audio devices and playback buffering can add latency.
+Noise reduction adds 50 ms of processing delay while active. Echo cancellation adds 25 ms of alignment and 2 ms of echo-filter buffering. The total processing delay is 77 ms with both active, 50 ms with noise reduction alone, 27 ms with echo cancellation alone, and 0 ms with both off. When you toggle either effect during capture, NoiseTrim crossfades between the two microphone timings over one 10 ms block. Output gain and peak protection run on the existing block and add no lookahead. Audio devices and playback buffering can add latency.
 
 On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. When supported by the CPU, operating system, and build toolchain, the kernels use 256-bit AVX-VNNI or AVX512-VNNI dot products. The native AVX2 kernels handle other AVX2/FMA CPUs. Machines missing either AVX2 or FMA use the built-in Tract implementation.
 

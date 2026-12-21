@@ -21,6 +21,7 @@ const HELPER: &str = if cfg!(windows) {
     "helper"
 };
 const REPLACEMENT: &str = "replacement";
+const RESOURCES: &str = "resources";
 const APPLY: &str = "--apply-noisetrim-update";
 const CLEANUP: &str = "--finish-noisetrim-update";
 pub(super) const ERROR_ENV: &str = "NOISETRIM_UPDATE_ERROR";
@@ -31,6 +32,7 @@ static HANDOFF: OnceLock<ChildStdin> = OnceLock::new();
 pub(super) struct Prepared {
     directory: TempDir,
     target: PathBuf,
+    resource_version: Option<semver::Version>,
 }
 
 impl Prepared {
@@ -49,7 +51,11 @@ impl Prepared {
                 parent.display()
             )
         })?;
-        Ok(Self { directory, target })
+        Ok(Self {
+            directory,
+            target,
+            resource_version: None,
+        })
     }
 
     pub(super) fn directory(&self) -> &Path {
@@ -78,6 +84,36 @@ impl Prepared {
     pub(super) fn prepare_helper(&self) -> Result<()> {
         fs::copy(&self.target, self.directory().join(HELPER))
             .context("Prepare the update helper")?;
+        Ok(())
+    }
+
+    pub(super) fn stage_resources(&mut self, version: &semver::Version) -> Result<PathBuf> {
+        let directory = self.directory().join(RESOURCES);
+        fs::create_dir(&directory)?;
+        self.resource_version = Some(version.clone());
+        Ok(directory)
+    }
+
+    pub(super) fn publish_resources(&self) -> Result<()> {
+        let Some(version) = &self.resource_version else {
+            return Ok(());
+        };
+        let directory = self.directory().join(RESOURCES);
+        let destination = self
+            .target
+            .parent()
+            .context("Find the installation folder")?
+            .join(RESOURCES)
+            .join(version.to_string());
+        fs::create_dir_all(&destination)?;
+        // The running executable still uses its own version's directory.
+        // Install every new resource before starting the executable handoff.
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            replace(&entry.path(), &destination.join(entry.file_name()))
+                .context("Install the new NoiseTrim resources")?;
+        }
+        fs::remove_dir(directory)?;
         Ok(())
     }
 

@@ -21,6 +21,20 @@ pub const MAX_OUTPUT_GAIN_DB: i32 = 24;
 const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
 
+#[cfg(noisetrim_external_models)]
+fn open_model_resource(name: &str) -> Result<std::fs::File> {
+    use anyhow::Context;
+
+    let exe = std::env::current_exe().context("Find the NoiseTrim executable")?;
+    let path = exe
+        .parent()
+        .context("Find the NoiseTrim folder")?
+        .join("resources")
+        .join(env!("CARGO_PKG_VERSION"))
+        .join(name);
+    std::fs::File::open(&path).with_context(|| format!("Open model resource {}", path.display()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
@@ -111,13 +125,13 @@ pub fn db_from_power(power: f32) -> f32 {
 }
 
 #[derive(Clone)]
-struct Delay {
+pub(crate) struct Delay {
     samples: Vec<f32>,
     next: usize,
 }
 
 impl Delay {
-    fn new(samples: usize) -> Self {
+    pub(crate) fn new(samples: usize) -> Self {
         assert!(samples > 0);
         Self {
             samples: vec![0.0; samples],
@@ -125,7 +139,7 @@ impl Delay {
         }
     }
 
-    fn push(&mut self, mut input: Frame) -> Frame {
+    pub(crate) fn push(&mut self, mut input: Frame) -> Frame {
         let delay = self.samples.len();
         if delay < HOP {
             input.rotate_right(delay);
@@ -148,6 +162,7 @@ pub struct Pipeline {
     dry_delay: Delay,
     denoiser: Option<Box<Denoiser>>,
     denoiser_mix: f32,
+    denoiser_delay_mix: f32,
     denoiser_warmup: usize,
     output_gain: OutputGain,
 }
@@ -163,12 +178,14 @@ impl Pipeline {
 
     pub(crate) fn with_denoiser(params: Params, denoiser: Option<Box<Denoiser>>) -> Self {
         let params = params.sanitized();
+        let denoise = params.denoise_enabled() && denoiser.is_some();
         Self {
             high_pass: HighPass::new(params.cutoff),
             high_pass_mix: f32::from(params.high_pass),
             dry_delay: Delay::new(DELAY_SAMPLES),
             denoiser,
             denoiser_mix: 0.0,
+            denoiser_delay_mix: f32::from(denoise),
             denoiser_warmup: dpdfnet::DELAY_HOPS,
             output_gain: OutputGain::new(params.output_gain_db),
         }
@@ -178,8 +195,13 @@ impl Pipeline {
         self.denoiser = Some(denoiser);
     }
 
+    /// Steady-state DPDFNet delay for the most recently applied settings.
     pub fn delay_samples(&self) -> usize {
-        DELAY_SAMPLES
+        if self.denoiser_delay_mix > 0.0 {
+            DELAY_SAMPLES
+        } else {
+            0
+        }
     }
 
     pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
@@ -206,9 +228,10 @@ impl Pipeline {
 
         let canceled = cancel_echo(&filtered);
         let cleaned = canceled.as_ref().unwrap_or(&filtered);
+        // Keep recent audio available for the one-hop transition into the delayed path.
         let dry = self.dry_delay.push(*cleaned);
         let mut denoised = dry;
-        let denoise = params.denoise_enabled();
+        let denoise = params.denoise_enabled() && self.denoiser.is_some();
         if (denoise || self.denoiser_mix > 0.0)
             && let Some(denoiser) = &mut self.denoiser
         {
@@ -229,13 +252,26 @@ impl Pipeline {
             self.denoiser_warmup = DENOISER_RESTART_HOPS;
         }
 
+        let target_delay_mix = f32::from(denoise);
+        let mut meter_delay_mix = self.denoiser_delay_mix;
+        blend(
+            cleaned,
+            &mut denoised,
+            &mut self.denoiser_delay_mix,
+            target_delay_mix,
+        );
         let output = self.output_gain.apply(denoised, params.output_gain_db);
 
         let levels = if measure {
             let echo_input_db = rms(&filtered);
             let echo_output_db = canceled.as_ref().map_or(echo_input_db, |frame| rms(frame));
+            let mut bypass = dry;
+            blend(cleaned, &mut bypass, &mut meter_delay_mix, target_delay_mix);
             Levels {
-                stages: [[echo_input_db, echo_output_db], [rms(&dry), rms(&denoised)]],
+                stages: [
+                    [echo_input_db, echo_output_db],
+                    [rms(&bypass), rms(&denoised)],
+                ],
             }
         } else {
             Levels::default()
@@ -259,7 +295,7 @@ fn tracked_input_gain(samples: &[f32], power: &mut f32, target_rms: f32, decay: 
 }
 
 /// Fade over one hop, or take the settled path without per-sample gain math.
-fn blend(dry: &Frame, wet: &mut Frame, mix: &mut f32, target: f32) {
+pub(crate) fn blend(dry: &Frame, wet: &mut Frame, mix: &mut f32, target: f32) {
     if *mix != target {
         let start = *mix;
         let step = (target - start) / HOP as f32;
@@ -297,7 +333,7 @@ mod tests {
 
         let mut expected = [0.0; HOP];
         let mut echo_input_db = 0.0;
-        let (_, levels) = pipeline
+        let (output, levels) = pipeline
             .process_frame(&raw, params, true, |filtered| {
                 echo_input_db = rms(filtered);
                 expected = filtered.map(|sample| sample * 0.5);
@@ -305,13 +341,8 @@ mod tests {
             })
             .unwrap();
         assert!(echo_input_db < rms(&raw) - 20.0);
-        assert_eq!(levels.stages[0], [echo_input_db, rms(&expected)]);
-
-        let (output, levels) = (0..DELAY_SAMPLES / HOP)
-            .map(|_| pipeline.process(&raw, params).unwrap())
-            .last()
-            .unwrap();
         assert_eq!(output, expected);
+        assert_eq!(levels.stages[0], [echo_input_db, rms(&expected)]);
         assert_eq!(levels.stages[1], [rms(&expected); 2]);
     }
 }

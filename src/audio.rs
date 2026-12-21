@@ -1185,6 +1185,7 @@ impl Active {
             let excess = backlog - keep;
             self.input.read_chunk(excess)?.commit_all();
             meters.input_dropped.fetch_add(excess as u32, Relaxed);
+            echo.capture_discontinuity()?;
         }
         if self.input.slots() < self.input_buffer.len() {
             return Ok(false);

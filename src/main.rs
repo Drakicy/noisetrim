@@ -58,6 +58,14 @@ fn main() -> eframe::Result<()> {
         eprintln!("Update the login startup command: {error:#}");
     }
 
+    #[cfg(target_os = "windows")]
+    let persistence_path = Some(
+        std::env::current_exe()
+            .and_then(|executable| windows_settings_path(&executable))
+            .context("Find noisetrim.ron beside the Windows executable")
+            .map_err(|error| eframe::Error::AppCreation(error.into()))?,
+    );
+    #[cfg(not(target_os = "windows"))]
     let persistence_path = eframe::storage_dir("mic-cleaner").and_then(|previous_dir| {
         let error = migrate_settings(&previous_dir, &data_dir).err()?;
         eprintln!("Migrate Mic Cleaner preferences: {error:#}");
@@ -89,6 +97,15 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_settings_path(executable: &Path) -> io::Result<std::path::PathBuf> {
+    Ok(executable
+        .parent()
+        .ok_or_else(|| io::Error::other("Cannot find the executable folder"))?
+        .join("noisetrim.ron"))
+}
+
+#[cfg(not(target_os = "windows"))]
 fn migrate_settings(previous_dir: &Path, data_dir: &Path) -> io::Result<()> {
     let destination = data_dir.join("app.ron");
     if destination.try_exists()? {
@@ -138,6 +155,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn migration_copies_legacy_settings_once() -> io::Result<()> {
         let previous = tempfile::tempdir()?;
@@ -153,6 +171,19 @@ mod tests {
         migrate_settings(previous.path(), current.path())?;
         assert_eq!(fs::read_to_string(&destination)?, "updated settings");
         assert_eq!(fs::read_to_string(&source)?, "legacy settings");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_settings_are_local_to_each_executable_folder() -> io::Result<()> {
+        let portable = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let first = windows_settings_path(&portable.path().join("noisetrim.exe"))?;
+        let other = windows_settings_path(&second.path().join("noisetrim.exe"))?;
+        assert_eq!(first, portable.path().join("noisetrim.ron"));
+        assert_eq!(other, second.path().join("noisetrim.ron"));
+        fs::write(&first, "portable settings")?;
+        assert!(!other.exists());
         Ok(())
     }
 }

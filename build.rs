@@ -6,7 +6,8 @@ use std::{
 fn main() {
     println!("cargo:rerun-if-changed=assets/noisetrim.rc");
     println!("cargo:rerun-if-changed=assets/noisetrim.ico");
-    println!("cargo:rerun-if-env-changed=NOISETRIM_BUNDLE_LICENSES");
+    println!("cargo:rerun-if-env-changed=NOISETRIM_EXTERNAL_MODELS");
+    println!("cargo:rustc-check-cfg=cfg(noisetrim_external_models)");
     println!("cargo:rustc-check-cfg=cfg(native_pipewire)");
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Find Cargo's target OS");
     build_localvqe();
@@ -36,18 +37,10 @@ fn main() {
     )
     .expect("Write NoiseTrim version information for Windows");
 
-    let macros: &[&str] = if env::var_os("NOISETRIM_BUNDLE_LICENSES").is_some() {
-        println!("cargo:rerun-if-changed=LICENSE");
-        println!("cargo:rerun-if-changed=src/dsp/dpdfnet/LICENSE-Apache");
-        println!("cargo:rerun-if-changed=src/dsp/dpdfnet/SOURCE.md");
-        println!("cargo:rerun-if-changed=src/dsp/localvqe/LICENSE-Apache");
-        println!("cargo:rerun-if-changed=src/dsp/localvqe/SOURCE.md");
-        println!("cargo:rerun-if-changed=dist/THIRD-PARTY-NOTICES.txt");
-        &["BUNDLE_LICENSES"]
-    } else {
-        &[]
-    };
-    embed_resource::compile_for("assets/noisetrim.rc", ["noisetrim"], macros)
+    if env::var_os("NOISETRIM_EXTERNAL_MODELS").is_some() {
+        println!("cargo:rustc-cfg=noisetrim_external_models");
+    }
+    embed_resource::compile_for("assets/noisetrim.rc", ["noisetrim"], embed_resource::NONE)
         .manifest_required()
         .expect("Embed NoiseTrim resources in the Windows executable");
 }
@@ -83,6 +76,18 @@ fn build_localvqe() {
                 path.parent().unwrap().display()
             );
         }
+    }
+    println!("cargo:rustc-check-cfg=cfg(native_localvqe_avx2)");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+        && !build.get_compiler().is_like_msvc()
+        && build.is_flag_supported("-mavx2").unwrap_or(false)
+    {
+        build
+            .clone()
+            .cpp_link_stdlib(None)
+            .define("NOISETRIM_LOCALVQE_AVX2", None)
+            .compile("noisetrim_localvqe_avx2");
+        println!("cargo:rustc-cfg=native_localvqe_avx2");
     }
     build.compile("noisetrim_localvqe");
     if windows_gnu {

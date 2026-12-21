@@ -1,6 +1,6 @@
 //! Streaming DPDFNet-2 at its native 48 kHz rate.
 
-use std::{io::Cursor, sync::Arc};
+use std::{io::Read, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
@@ -21,7 +21,13 @@ const BINS: usize = HOP + 1;
 const SPECTRUM_SIZE: usize = BINS * 2;
 const TARGET_RMS: f32 = 0.031_622_775; // −30 dBFS
 const POWER_DECAY_PER_HOP: f32 = 0.986_28; // 6 dB/s at 100 hops/s
-const MODEL: &[u8] = include_bytes!("dpdfnet2_48khz_hr.onnx");
+
+fn onnx_model() -> Result<impl Read> {
+    #[cfg(noisetrim_external_models)]
+    return super::open_model_resource("dpdfnet2_48khz_hr.onnx");
+    #[cfg(not(noisetrim_external_models))]
+    Ok(include_bytes!("dpdfnet2_48khz_hr.onnx").as_slice())
+}
 
 enum Model {
     Tract(Box<TypedRunnableModel<TypedModel>>),
@@ -129,7 +135,7 @@ impl Denoiser {
 
     fn read_onnx(onnx: &tract_onnx::Onnx) -> Result<(tract_onnx::pb::ModelProto, Vec<f32>)> {
         let proto = onnx
-            .proto_model_for_read(&mut Cursor::new(MODEL))
+            .proto_model_for_read(&mut onnx_model()?)
             .context("Read DPDFNet-2 ONNX")?;
         let metadata = |key| {
             proto

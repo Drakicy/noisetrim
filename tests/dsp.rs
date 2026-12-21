@@ -144,7 +144,7 @@ fn quiet_speech_survives_denoising_and_fixed_gain() {
 }
 
 #[test]
-fn chain_bypass_and_live_gain_changes_keep_the_same_delay() {
+fn chain_bypass_and_live_gain_changes_add_no_delay() {
     let bypass = Params {
         high_pass: false,
         denoise: false,
@@ -154,7 +154,6 @@ fn chain_bypass_and_live_gain_changes_keep_the_same_delay() {
         output_gain_db: 6,
         ..bypass
     };
-    let delay = RATE * 50 / 1_000;
     for initial in [bypass, enabled] {
         let mut chain = Pipeline::new(initial).unwrap();
         let mut input = Vec::new();
@@ -168,27 +167,53 @@ fn chain_bypass_and_live_gain_changes_keep_the_same_delay() {
             };
             input.extend(raw);
             output.extend(chain.process(&raw, params).unwrap().0);
-            assert_eq!(chain.delay_samples(), delay);
+            assert_eq!(chain.delay_samples(), 0);
         }
-        assert!(output[..delay].iter().all(|&x| x == 0.0));
-        for (&dry, &wet) in input.iter().zip(&output[delay..]) {
+        for (&dry, &wet) in input.iter().zip(&output) {
             assert_eq!(dry.is_sign_positive(), wet.is_sign_positive());
         }
-        assert!(output[delay + 1] > 0.0);
+        assert!(output[1] > 0.0);
     }
+}
 
-    let zero_attenuation = Params {
-        denoise: true,
-        attenuation: 0,
-        ..bypass
+#[test]
+fn live_noise_reduction_switches_between_current_and_delayed_audio() {
+    let on = Params {
+        high_pass: false,
+        ..Params::default()
     };
-    let pulse = [0.125; HOP];
-    let mut chain = Pipeline::new(bypass).unwrap();
-    let mut output = chain.process(&pulse, zero_attenuation).unwrap().0.to_vec();
-    while output.len() < delay + HOP {
-        output.extend(chain.process(&[0.0; HOP], zero_attenuation).unwrap().0);
+    for bypass in [
+        Params {
+            denoise: false,
+            ..on
+        },
+        Params {
+            attenuation: 0,
+            ..on
+        },
+    ] {
+        let mut chain = Pipeline::new(bypass).unwrap();
+        let history = [0.125; HOP];
+        let current = [0.25; HOP];
+        for _ in 0..DELAY_SAMPLES / HOP {
+            assert_eq!(chain.process(&history, bypass).unwrap().0, history);
+        }
+        assert_eq!(chain.delay_samples(), 0);
+
+        let (entering, _) = chain.process(&current, on).unwrap();
+        assert!(entering[0] > entering[HOP - 1]);
+        assert_eq!(entering[HOP - 1], history[0]);
+        assert_eq!(chain.delay_samples(), DELAY_SAMPLES);
+        for _ in 0..20 {
+            chain.process(&history, on).unwrap();
+        }
+
+        let (leaving, _) = chain.process(&current, bypass).unwrap();
+        assert!(leaving.iter().all(|sample| sample.is_finite()));
+        assert_eq!(leaving[HOP - 1], current[0]);
+        assert_eq!(chain.delay_samples(), 0);
+        assert_eq!(chain.process(&history, bypass).unwrap().0, history);
     }
-    assert_eq!(output[delay..delay + HOP], pulse);
 }
 
 #[test]
@@ -249,11 +274,8 @@ fn manual_output_gain_preserves_peak_protection() {
             ..bypass
         };
         let mut chain = Pipeline::new(params).unwrap();
-        for (amplitude, hop) in [(0.01, 0), (0.03, DELAY_SAMPLES / HOP + 1)] {
+        for (hop, amplitude) in [0.01, 0.03].into_iter().enumerate() {
             let input = tone(hop, 440.0, amplitude);
-            for _ in 0..DELAY_SAMPLES / HOP {
-                chain.process(&input, params).unwrap();
-            }
             let output = chain.process(&input, params).unwrap().0;
             assert!((rms(&output) - rms(&input) - gain_db as f32).abs() < 0.1);
         }
@@ -265,10 +287,7 @@ fn manual_output_gain_preserves_peak_protection() {
     };
     let mut chain = Pipeline::new(boosted).unwrap();
     let strong = tone(0, 440.0, 0.99);
-    for _ in 0..DELAY_SAMPLES / HOP {
-        chain.process(&strong, boosted).unwrap();
-    }
-    let (limited, _) = chain.process(&[0.0; HOP], boosted).unwrap();
+    let (limited, _) = chain.process(&strong, boosted).unwrap();
     assert!(limited.iter().all(|sample| sample.abs() <= 0.892));
     assert!(limited.iter().any(|sample| sample.abs() > 0.80));
 }

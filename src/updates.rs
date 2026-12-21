@@ -26,6 +26,18 @@ const GITHUB_REPOSITORY: &str = match option_env!("GITHUB_REPOSITORY") {
 };
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
+const WINDOWS_ZIP: &str = "-windows-x64.zip";
+const WINDOWS_RESOURCES: &[&str] = &[
+    "dpdfnet2_48khz_hr.onnx",
+    "dpdfnet2-weights.f32.gz",
+    "localvqe-v1.4-aec-2.7k.f32",
+    "NoiseTrim-MIT.txt",
+    "DPDFNet-Apache-2.0.txt",
+    "DPDFNet-source.md",
+    "LocalVQE-Apache-2.0.txt",
+    "LocalVQE-source.md",
+    "THIRD-PARTY-NOTICES.txt",
+];
 const USER_AGENT: &str = concat!("NoiseTrim/", env!("CARGO_PKG_VERSION"));
 
 pub fn releases_url() -> String {
@@ -61,11 +73,10 @@ impl Platform {
         version.pre.is_empty().then_some(version)
     }
 
-    fn matches_asset(self, name: &str) -> bool {
-        let name = name.to_ascii_lowercase();
+    fn asset_suffixes(self) -> &'static [&'static str] {
         match self {
-            Self::Linux => name.ends_with("-linux-x86_64.tar.gz"),
-            Self::Windows => name.ends_with("-windows-x64.exe"),
+            Self::Linux => &["-linux-x86_64.tar.gz"],
+            Self::Windows => &[WINDOWS_ZIP, "-windows-x64.exe"],
         }
     }
 }
@@ -326,14 +337,22 @@ fn newest_update(
             if !version.cmp_precedence(installed).is_gt() {
                 return None;
             }
-            let (asset, checksum) = release.assets.iter().find_map(|asset| {
-                if !platform.matches_asset(&asset.name) {
-                    return None;
-                }
-                let name = format!("{}.sha256", asset.name);
-                let checksum = release.assets.iter().find(|other| other.name == name)?;
-                Some((asset.clone(), checksum.id))
-            })?;
+            let (asset, checksum) =
+                platform
+                    .asset_suffixes()
+                    .iter()
+                    .copied()
+                    .find_map(|suffix| {
+                        release.assets.iter().find_map(|asset| {
+                            if !asset.name.to_ascii_lowercase().ends_with(suffix) {
+                                return None;
+                            }
+                            let name = format!("{}.sha256", asset.name);
+                            let checksum =
+                                release.assets.iter().find(|other| other.name == name)?;
+                            Some((asset.clone(), checksum.id))
+                        })
+                    })?;
             Some(Update {
                 version,
                 platform,
@@ -349,9 +368,10 @@ fn download_github(update: &Update) -> Result<install::Prepared> {
     let agent = github_agent(Duration::from_secs(180), 5);
     let target = env::current_exe().context("Find the installed executable")?;
     let download = download_assets(&agent, &release_api_url(), token.as_deref(), update)?;
-    let prepared = install::Prepared::new(target)?;
+    let mut prepared = install::Prepared::new(target)?;
     prepared.prepare_helper()?;
-    stage_download(update, &prepared, download)?;
+    stage_download(update, &mut prepared, download)?;
+    prepared.publish_resources()?;
     Ok(prepared)
 }
 
@@ -406,8 +426,16 @@ fn download_assets(
     Ok(download)
 }
 
-fn stage_download(update: &Update, prepared: &install::Prepared, download: File) -> Result<()> {
+fn stage_download(update: &Update, prepared: &mut install::Prepared, download: File) -> Result<()> {
     if update.platform == Platform::Windows {
+        if update
+            .asset
+            .name
+            .to_ascii_lowercase()
+            .ends_with(WINDOWS_ZIP)
+        {
+            return stage_windows_archive(prepared, download, &update.version);
+        }
         return stage_executable(prepared, download, b"MZ", None);
     }
     #[cfg(target_os = "linux")]
@@ -416,6 +444,47 @@ fn stage_download(update: &Update, prepared: &install::Prepared, download: File)
     }
     #[cfg(not(target_os = "linux"))]
     anyhow::bail!("This release archive requires Linux")
+}
+
+fn stage_windows_archive(
+    prepared: &mut install::Prepared,
+    download: File,
+    version: &Version,
+) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(download).context("Open the Windows release ZIP")?;
+    let (binary, size) = windows_zip_entry(&mut zip, "noisetrim.exe")?;
+    stage_executable(prepared, binary, b"MZ", Some(size))?;
+    let mut remaining = MAX_ASSET_BYTES - size;
+    let folder = prepared.stage_resources(version)?;
+    for &name in WINDOWS_RESOURCES {
+        let entry = format!("resources/{version}/{name}");
+        let (mut resource, size) = windows_zip_entry(&mut zip, &entry)?;
+        remaining = remaining
+            .checked_sub(size)
+            .context("The Windows ZIP is too large")?;
+        let mut file = File::create_new(folder.join(name))?;
+        ensure!(
+            io::copy(&mut resource, &mut file)? == size,
+            "Incomplete ZIP entry {entry}"
+        );
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn windows_zip_entry<'a>(
+    zip: &'a mut zip::ZipArchive<File>,
+    name: &str,
+) -> Result<(impl Read + 'a, u64)> {
+    let entry = zip
+        .by_name(name)
+        .with_context(|| format!("Find {name} in the ZIP"))?;
+    ensure!(
+        entry.is_file() && (1..=MAX_ASSET_BYTES).contains(&entry.size()),
+        "Invalid ZIP entry {name}"
+    );
+    let size = entry.size();
+    Ok((entry.take(size + 1), size))
 }
 
 fn parse_checksum(contents: &str, asset: &str) -> Result<[u8; 32]> {
@@ -585,6 +654,26 @@ mod tests {
     }
 
     #[test]
+    fn prefers_a_windows_zip_with_a_matching_checksum() {
+        let exe = "NoiseTrim-0.2.0-windows-x64.exe";
+        let zip = "NoiseTrim-0.2.0-windows-x64.zip";
+        let mut both = release("v0.2.0", exe);
+        both.assets.extend(release("v0.2.0", zip).assets);
+        let select = |release| {
+            newest_update(&Version::new(0, 1, 0), Platform::Windows, vec![release])
+                .unwrap()
+                .asset
+                .name
+        };
+        assert_eq!(select(both), zip);
+        let mut missing_checksum = release("v0.2.0", exe);
+        missing_checksum
+            .assets
+            .push(release("v0.2.0", zip).assets.remove(0));
+        assert_eq!(select(missing_checksum), exe);
+    }
+
+    #[test]
     fn checks_all_release_pages_and_sends_authentication() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/releases", listener.local_addr().unwrap());
@@ -626,10 +715,23 @@ mod tests {
     }
 
     #[test]
-    fn stages_only_a_verified_download_and_keeps_the_old_executable() {
-        let name = "noisetrim-0.2.0-windows-x64.exe";
+    fn stages_and_installs_verified_windows_resources_without_touching_settings() {
+        let name = "noisetrim-0.2.0-windows-x64.zip";
         let executable = b"MZfixture";
-        let hex: String = digest::digest(&SHA256, executable)
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("noisetrim.exe", options).unwrap();
+        zip.write_all(executable).unwrap();
+        for resource in WINDOWS_RESOURCES {
+            zip.start_file(format!("resources/0.2.0/{resource}"), options)
+                .unwrap();
+            zip.write_all(resource.as_bytes()).unwrap();
+        }
+        zip.start_file("noisetrim.ron", options).unwrap();
+        zip.write_all(b"packaged settings").unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        let hex: String = digest::digest(&SHA256, &zip)
             .as_ref()
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -643,12 +745,14 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("NoiseTrim.exe");
+        let settings = dir.path().join("noisetrim.ron");
+        let old_model = dir.path().join("resources/0.1.0/dpdfnet2_48khz_hr.onnx");
         std::fs::write(&target, b"old executable").unwrap();
+        std::fs::write(&settings, b"personal settings").unwrap();
+        std::fs::create_dir_all(old_model.parent().unwrap()).unwrap();
+        std::fs::write(&old_model, b"old model").unwrap();
 
-        for (data, verified) in [
-            (executable.as_slice(), true),
-            (b"MZwrong".as_slice(), false),
-        ] {
+        for (data, verified) in [(b"wrong archive".to_vec(), false), (zip, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}/releases", listener.local_addr().unwrap());
             let checksum = checksum.clone();
@@ -656,7 +760,7 @@ mod tests {
                 for (path, body) in [
                     ("/releases/assets/2", Some(checksum.as_bytes())),
                     ("/releases/assets/1", None),
-                    ("/download", Some(data)),
+                    ("/download", Some(data.as_slice())),
                 ] {
                     let (mut client, request) = read_request(&listener);
                     assert!(request.starts_with(&format!("get {path} ")));
@@ -685,18 +789,26 @@ mod tests {
                 .timeout_global(Some(Duration::from_secs(3)))
                 .build()
                 .into();
-            let prepared = install::Prepared::new(target.clone()).unwrap();
+            let mut prepared = install::Prepared::new(target.clone()).unwrap();
             let result = download_assets(&agent, &endpoint, Some("test-token"), &update)
-                .and_then(|download| stage_download(&update, &prepared, download));
+                .and_then(|download| stage_download(&update, &mut prepared, download));
             let staged = prepared.directory().join("replacement");
             if verified {
                 result.unwrap();
                 assert_eq!(std::fs::read(staged).unwrap(), executable);
+                prepared.publish_resources().unwrap();
+                for resource in WINDOWS_RESOURCES {
+                    let path = dir.path().join("resources/0.2.0").join(resource);
+                    assert_eq!(std::fs::read(path).unwrap(), resource.as_bytes());
+                }
             } else {
                 assert!(result.unwrap_err().to_string().contains("checksum"));
                 assert!(!staged.exists());
+                assert!(!dir.path().join("resources/0.2.0").exists());
             }
             assert_eq!(std::fs::read(&target).unwrap(), b"old executable");
+            assert_eq!(std::fs::read(&settings).unwrap(), b"personal settings");
+            assert_eq!(std::fs::read(&old_model).unwrap(), b"old model");
             server.join().unwrap();
         }
     }

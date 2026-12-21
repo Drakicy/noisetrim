@@ -92,10 +92,8 @@ mod tests {
         let mut preparation = DenoiserPreparation::new(off)?;
         let mut pipeline = Pipeline::with_denoiser(off, preparation.for_capture());
         let input = [0.125; HOP];
-        for _ in 0..DELAY_SAMPLES / HOP {
-            assert_eq!(pipeline.process(&input, off)?.0, [0.0; HOP]);
-        }
         assert_eq!(pipeline.process(&input, off)?.0, input);
+        assert_eq!(pipeline.delay_samples(), 0);
 
         let on = Params {
             denoise: true,
@@ -104,6 +102,7 @@ mod tests {
         assert!(preparation.update(on)?.is_none());
         assert!(matches!(preparation, DenoiserPreparation::Loading(_)));
         assert_eq!(pipeline.process(&input, on)?.0, input);
+        assert_eq!(pipeline.delay_samples(), 0);
         assert!(preparation.update(off)?.is_none());
 
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -118,13 +117,17 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         pipeline.set_denoiser(model);
-        assert_eq!(pipeline.process(&input, on)?.0, input);
+        let (output, _) = pipeline.process(&input, on)?;
+        assert!(output[0] > output[HOP - 1]);
+        assert_eq!(output[HOP - 1], 0.0);
         assert_eq!(pipeline.delay_samples(), DELAY_SAMPLES);
         let mut enhanced = false;
-        for _ in 0..40 {
+        for hop in 0..40 {
             let (output, _) = pipeline.process(&input, on)?;
             assert!(output.iter().all(|sample| sample.is_finite()));
-            enhanced |= output != input;
+            if hop >= 20 {
+                enhanced |= output != input;
+            }
         }
         assert!(enhanced, "Noise reduction did not take effect");
         assert!(preparation.update(on)?.is_none());

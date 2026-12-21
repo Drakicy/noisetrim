@@ -3,6 +3,16 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 
+pub(crate) fn sinc_parameters() -> SincInterpolationParameters {
+    SincInterpolationParameters {
+        sinc_len: 96,
+        f_cutoff: 0.92,
+        interpolation: SincInterpolationType::Linear,
+        oversampling_factor: 128,
+        window: WindowFunction::BlackmanHarris2,
+    }
+}
+
 pub struct Converter {
     inner: SincFixedIn<f32>,
     output: Vec<f32>,
@@ -10,17 +20,10 @@ pub struct Converter {
 
 impl Converter {
     pub fn new(input_rate: usize, output_rate: usize, chunk: usize) -> Result<Self> {
-        let parameters = SincInterpolationParameters {
-            sinc_len: 96,
-            f_cutoff: 0.92,
-            interpolation: SincInterpolationType::Linear,
-            oversampling_factor: 128,
-            window: WindowFunction::BlackmanHarris2,
-        };
         let inner = SincFixedIn::new(
             output_rate as f64 / input_rate as f64,
             1.01,
-            parameters,
+            sinc_parameters(),
             chunk,
             1,
         )?;

@@ -1,6 +1,6 @@
 # Releases
 
-Publish the Linux archive and Windows executable together under a shared tag such as `v1.2.6`. Keep the tag version in sync with `Cargo.toml` and build both packages from the same commit on `main`.
+Set the version in `Cargo.toml` and `Cargo.lock`, then run **Release NoiseTrim** from `main`. The workflow tests and packages Linux and Windows in parallel from the same commit. It verifies both checksums before attaching the two packages and their checksums to a shared `v<version>` draft. Enable **Publish after both packages pass verification** to publish in the same run, or leave it off to review the draft first. You can provide release notes when starting the run.
 
 ## Linux x86-64
 
@@ -9,16 +9,14 @@ The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It n
 Download the archive and checksum from the corresponding GitHub release. Run these commands in the directory containing both downloads.
 
 ```bash
-sha256sum -c noisetrim-1.2.6-linux-x86_64.tar.gz.sha256
-tar -xzf noisetrim-1.2.6-linux-x86_64.tar.gz
+sha256sum -c noisetrim-1.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf noisetrim-1.3.0-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local"
-cp -a noisetrim-1.2.6-linux-x86_64/. "$HOME/.local/"
+cp -a noisetrim-1.3.0-linux-x86_64/. "$HOME/.local/"
 "$HOME/.local/bin/noisetrim"
 ```
 
 The application-menu entry runs `noisetrim` from `PATH`. Include `~/.local/bin` in your desktop session’s `PATH` when using that entry.
-
-Run **Prepare Linux release** from the repository's **Actions** tab to build, test, and attach the archive and checksum to the shared `v<version>` draft. Leave the source input blank to package the workflow commit. An existing draft must point to the same commit.
 
 To prepare the files locally, build and test on Ubuntu 24.04 with the Rust version in the [build workflow](../.github/workflows/ci.yml). Install a C++17 compiler, `libasound2-dev`, `libpipewire-0.3-dev`, `pkg-config`, and [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3) on the build machine. Run from the repository root.
 
@@ -33,14 +31,11 @@ Upload the archive and its `.sha256` file from `dist/` to the shared draft. Test
 
 ## Windows x64
 
-Download the Windows x64 `.exe` and double-click it to open NoiseTrim. It targets x64 Windows 10 build 19041 and later, including Windows 11. Keep the executable at a fixed path if you use **Start with the system**. To route audio into other apps, choose a virtual audio cable's playback device in NoiseTrim.
+Extract the Windows x64 ZIP into a writable folder and run `noisetrim.exe`. It targets x64 Windows 10 build 19041 and later, including Windows 11. Keep `resources` with the executable. NoiseTrim saves your settings in `noisetrim.ron` next to the executable and uses defaults on a fresh extraction. If the executable's path changes, turn **Start with the system** off and on to register the new path. To route audio into other apps, choose a virtual audio cable's playback device in NoiseTrim.
 
-1. Run **Build Windows executable** in GitHub Actions and download the executable artifact.
-2. Launch it on Windows x64 and test routing with a virtual audio cable. Choose the cable's playback device in NoiseTrim and record from its paired recording device.
-3. Use the shared `v<version>` draft targeting the build run's commit. Run **Build Windows executable** again with that successful run ID in `draft_from_run` to attach the executable and its SHA-256 checksum. Keep the `-windows-x64.exe` suffix so NoiseTrim recognizes the update.
-4. Publish the draft once the Linux and Windows files and their checksums are attached.
+The release workflow runs the Windows test suite from the extracted ZIP. For a live routing check, choose a virtual audio cable's playback device in NoiseTrim and record from the paired recording device. Keep the `-windows-x64.zip` suffix so NoiseTrim recognizes the update.
 
-To build locally, use an x64 Developer PowerShell with the Windows SDK, Rust with the `x86_64-pc-windows-msvc` target, and `cargo-about` 0.9.3 installed with the `cli` feature. The build writes the executable to `dist` with the C runtime statically linked and license notices embedded in the executable's resources.
+To build locally, use an x64 Developer PowerShell with the Windows SDK, Rust with the `x86_64-pc-windows-msvc` target, and `cargo-about` 0.9.3 installed with the `cli` feature. The build writes a ZIP to `dist` containing the executable, DPDFNet and LocalVQE weights, and license notices. The executable statically links the C runtime.
 
 ```powershell
 windows/build-portable.ps1
@@ -50,4 +45,4 @@ windows/build-portable.ps1
 
 The build workflows use GitHub-hosted runners and GitHub’s built-in workflow token. GitHub Actions sets `GITHUB_REPOSITORY` to the repository that builds the app. NoiseTrim uses that repository for update checks and downloads. For local builds it defaults to `Drakicy/NoiseTrim`. Set `GITHUB_REPOSITORY` to `OWNER/REPOSITORY` before building locally for a different repository.
 
-**Update now** uses the release's executable or Linux archive and the matching `.sha256` asset. Publish both assets together for each platform. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install a build from that repository manually once to switch future update checks to it.
+**Update now** uses the release archive and the matching `.sha256` asset. Publish both assets together for each platform. Windows updates install the new version's resources and replace the executable in place. The settings file stays in the installation folder. Older standalone Windows builds recognize only executable downloads. Install the first ZIP release manually to switch future updates to the ZIP. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install a build from that repository manually once to switch future update checks to it.

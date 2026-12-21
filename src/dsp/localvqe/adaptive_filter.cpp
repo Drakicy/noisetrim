@@ -1,6 +1,6 @@
 // LocalVQE v1.4-AEC 2.7K adaptive echo filter. See SOURCE.md and LICENSE-Apache.
 // Copyright the LocalVQE contributors.
-// Adapted for NoiseTrim with embedded weights and a C interface.
+// Adapted for NoiseTrim with a C interface.
 #include "weights.h"
 
 #include <algorithm>
@@ -10,12 +10,27 @@
 #include <memory>
 #include <vector>
 
+#if defined(NOISETRIM_LOCALVQE_AVX2)
+// Enable AVX2 only for this kernel's functions. Applying -mavx2 to the
+// whole file can also specialize shared C++ library template functions.
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2"))), apply_to=function)
+#else
+#pragma GCC push_options
+#pragma GCC target("avx2")
+#endif
+#define noisetrim_localvqe_create noisetrim_localvqe_avx2_create
+#define noisetrim_localvqe_destroy noisetrim_localvqe_avx2_destroy
+#define noisetrim_localvqe_reset noisetrim_localvqe_avx2_reset
+#define noisetrim_localvqe_process noisetrim_localvqe_avx2_process
+#endif
+
 namespace {
 
 struct daf_frontend {
     // ---- filter constants ----
-    static constexpr int M = 128;          // block (8 ms)
-    static constexpr int N = 128;          // partitions (1.024 s span)
+    static constexpr int M = 128;          // 2.67 ms at 48 kHz
+    static constexpr int N = 128;          // partitions (341 ms at 48 kHz)
     static constexpr int NFFT = 256;
     static constexpr int NB = 129;         // bins
     static constexpr int K_ITER = 2;       // data-reuse updates per block
@@ -41,7 +56,8 @@ struct daf_frontend {
     std::vector<float> x_old;              // (M)
     int p_idx = 0;
 
-    // controller state
+    // controller weights and state
+    ControllerWeights weights;
     std::vector<float> hg;                 // (8)
     std::vector<float> hb;                 // (NB, 16)
     std::vector<float> hp;                 // (N, 8)
@@ -60,7 +76,7 @@ struct daf_frontend {
                                            // estimate past LOCK_AFTER (stable
                                            // ref stream; re-shifts force filter
                                            // re-convergence)
-    static constexpr long long LOCK_AFTER = 56000;  // 3.5 s
+    static constexpr long long LOCK_AFTER = 56000;  // 1.17 s at 48 kHz
 
     // ref delay line for shift application
     std::vector<float> ref_dline;          // G_MAXLAG + M
@@ -181,17 +197,6 @@ void daf_reset(daf_frontend& fe) {
     fe.ref_dpos = 0;
 }
 
-// Put weights for adjacent gates next to each other so the compiler can
-// vectorize across gates while preserving each dot product's summation order.
-template <size_t Inputs, size_t Gates>
-constexpr auto transpose_gates(const std::array<float, Inputs * Gates>& weights) {
-    std::array<float, Inputs * Gates> transposed{};
-    for (size_t gate = 0; gate < Gates; ++gate)
-        for (size_t input = 0; input < Inputs; ++input)
-            transposed[input * Gates + gate] = weights[gate * Inputs + input];
-    return transposed;
-}
-
 // torch GRUCell: gates [r,z,n]; h' = (1-z)*n + z*h
 template <size_t Inputs, size_t Gates>
 static void gru_cell(const float* x, float* h,
@@ -308,6 +313,29 @@ static void gcc_update(daf_frontend& fe) {
         fe.gcc_locked = true;
 }
 
+// Preserve the accumulation order across partitions while keeping each tile's
+// frequency-bin sums in registers, including the second prediction.
+static void predict_echo(const daf_frontend& fe, float* yr, float* yi) {
+    constexpr int NB = daf_frontend::NB, N = daf_frontend::N;
+    for (int k0 = 0; k0 < NB; k0 += 16) {
+        const int kn = std::min(16, NB - k0);
+        float ar[16] = {}, ai[16] = {};
+        for (int p = 0; p < N; ++p) {
+            const float* hr = fe.Hr.data() + p * NB + k0;
+            const float* hi = fe.Hi.data() + p * NB + k0;
+            const size_t reference = fe.reference_partition(p) + k0;
+            const float* xr = fe.Xr_r.data() + reference;
+            const float* xi = fe.Xr_i.data() + reference;
+            for (int k = 0; k < 16; ++k) {
+                ar[k] += hr[k] * xr[k] - hi[k] * xi[k];
+                ai[k] += hr[k] * xi[k] + hi[k] * xr[k];
+            }
+        }
+        std::copy_n(ar, kn, yr + k0);
+        std::copy_n(ai, kn, yi + k0);
+    }
+}
+
 // ── one M-sample filter block ──────────────────────────────────────────────
 static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
                       float* e_out) {
@@ -330,27 +358,7 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
     std::memcpy(fe.Xr_r.data() + newest, Xr_.data(), NB * sizeof(float));
     std::memcpy(fe.Xr_i.data() + newest, Xi_.data(), NB * sizeof(float));
 
-    // predict echo — k-tiled: accumulators stay in registers across the
-    // 128-partition reduction (was: Yr/Yi round-tripped L1 every p).
-    {
-        float* __restrict yr = Yr.data(); float* __restrict yi = Yi.data();
-        for (int k0 = 0; k0 < NB; k0 += 16) {
-            const int kn = std::min(16, NB - k0);
-            float ar[16] = {0}, ai[16] = {0};
-            for (int p = 0; p < N; p++) {
-                const float* __restrict hr = &fe.Hr[(size_t)p*NB] + k0;
-                const float* __restrict hi = &fe.Hi[(size_t)p*NB] + k0;
-                const size_t reference = fe.reference_partition(p) + k0;
-                const float* __restrict xr = &fe.Xr_r[reference];
-                const float* __restrict xi = &fe.Xr_i[reference];
-                for (int k = 0; k < 16; k++) {
-                    ar[k] += hr[k]*xr[k] - hi[k]*xi[k];
-                    ai[k] += hr[k]*xi[k] + hi[k]*xr[k];
-                }
-            }
-            for (int k = 0; k < kn; k++) { yr[k0+k] = ar[k]; yi[k0+k] = ai[k]; }
-        }
-    }
+    predict_echo(fe, Yr.data(), Yi.data());
     irfft(Yr.data(), Yi.data(), NF, buf.data());
     for (int i = 0; i < M; i++) e_out[i] = d_cur[i] - buf[M + i];
 
@@ -402,26 +410,21 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
     for (int k = 0; k < NB; k++)
         for (int j = 0; j < 10; j++) fg[j] += fbins[(size_t)k*10 + j];
     for (int j = 0; j < 10; j++) fg[j] /= (float)NB;
-    cos_ln(fg.data(), fb.data(), weights::g_ln_w.data(), weights::g_ln_b.data(), 10);
-    static constexpr auto global_input = transpose_gates<10, 24>(weights::g_wih);
-    static constexpr auto global_hidden = transpose_gates<8, 24>(weights::g_whh);
-    gru_cell<10>(fb.data(), fe.hg.data(), global_input, global_hidden,
-                 weights::g_bih, weights::g_bhh);
+    const auto& weights = fe.weights;
+    cos_ln(fg.data(), fb.data(), weights.g_ln_w.data(), weights.g_ln_b.data(), 10);
+    gru_cell<10>(fb.data(), fe.hg.data(), weights.g_wih, weights.g_whh,
+                 weights.g_bih, weights.g_bhh);
     // per-bin backbone: [LN6(f)|cos|ctx8] -> GRU(18->16) -> g = 2σ(head)
-    static constexpr auto bin_input = transpose_gates<18, 48>(weights::b_wih);
-    static constexpr auto bin_hidden = transpose_gates<16, 48>(weights::b_whh);
     for (int k = 0; k < NB; k++) {
-        cos_ln(&fbins[(size_t)k*10], fbn.data(), weights::b_ln_w.data(), weights::b_ln_b.data(), 10);
+        cos_ln(&fbins[(size_t)k*10], fbn.data(), weights.b_ln_w.data(), weights.b_ln_b.data(), 10);
         std::memcpy(fbn.data() + 10, fe.hg.data(), 8 * sizeof(float));
-        gru_cell<18>(fbn.data(), &fe.hb[(size_t)k*16], bin_input, bin_hidden,
-                     weights::b_bih, weights::b_bhh);
-        float z = weights::head_b[0];
-        for (int i = 0; i < 16; i++) z += weights::head_w[i] * fe.hb[(size_t)k*16 + i];
+        gru_cell<18>(fbn.data(), &fe.hb[(size_t)k*16], weights.b_wih, weights.b_whh,
+                     weights.b_bih, weights.b_bhh);
+        float z = weights.head_b[0];
+        for (int i = 0; i < 16; i++) z += weights.head_w[i] * fe.hb[(size_t)k*16 + i];
         gbin[k] = 2.0f / (1.0f + expf(-z));
     }
     // per-partition branch: [LN2(logH2,logP)|ctx8] -> GRU(10->8) -> s = 2σ
-    static constexpr auto partition_input = transpose_gates<10, 24>(weights::p_wih);
-    static constexpr auto partition_hidden = transpose_gates<8, 24>(weights::p_whh);
     for (int p = 0; p < N; p++) {
         float h2 = 0, pm = 0;
         const float* hr = &fe.Hr[(size_t)p*NB]; const float* hi = &fe.Hi[(size_t)p*NB];
@@ -432,13 +435,13 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
         float var = 0.5f*((f2[0]-mean)*(f2[0]-mean) + (f2[1]-mean)*(f2[1]-mean));
         const float inv = 1.0f / sqrtf(var + 1e-5f);
         float in10[10];
-        in10[0] = (f2[0]-mean)*inv*weights::p_ln_w[0] + weights::p_ln_b[0];
-        in10[1] = (f2[1]-mean)*inv*weights::p_ln_w[1] + weights::p_ln_b[1];
+        in10[0] = (f2[0]-mean)*inv*weights.p_ln_w[0] + weights.p_ln_b[0];
+        in10[1] = (f2[1]-mean)*inv*weights.p_ln_w[1] + weights.p_ln_b[1];
         std::memcpy(in10 + 2, fe.hg.data(), 8 * sizeof(float));
-        gru_cell<10>(in10, &fe.hp[(size_t)p*8], partition_input, partition_hidden,
-                     weights::p_bih, weights::p_bhh);
-        float z = weights::p_head_b[0];
-        for (int i = 0; i < 8; i++) z += weights::p_head_w[i] * fe.hp[(size_t)p*8 + i];
+        gru_cell<10>(in10, &fe.hp[(size_t)p*8], weights.p_wih, weights.p_whh,
+                     weights.p_bih, weights.p_bhh);
+        float z = weights.p_head_b[0];
+        for (int i = 0; i < 8; i++) z += weights.p_head_w[i] * fe.hp[(size_t)p*8 + i];
         spart[p] = 2.0f / (1.0f + expf(-z));
     }
 
@@ -480,17 +483,7 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
         const float* er = Er.data(); const float* ei = Ei.data();
         static thread_local std::vector<float> E2r(NB), E2i(NB);
         if (it > 0) {
-            std::fill(Yr.begin(), Yr.end(), 0.0f); std::fill(Yi.begin(), Yi.end(), 0.0f);
-            for (int p = 0; p < N; p++) {
-                const float* hr = &fe.Hr[(size_t)p*NB]; const float* hi = &fe.Hi[(size_t)p*NB];
-                const size_t reference = fe.reference_partition(p);
-                const float* xr = &fe.Xr_r[reference]; const float* xi = &fe.Xr_i[reference];
-                float* __restrict yr = Yr.data(); float* __restrict yi = Yi.data();
-                for (int k = 0; k < NB; k++) {
-                    yr[k] += hr[k]*xr[k] - hi[k]*xi[k];
-                    yi[k] += hr[k]*xi[k] + hi[k]*xr[k];
-                }
-            }
+            predict_echo(fe, Yr.data(), Yi.data());
             irfft(Yr.data(), Yi.data(), NF, buf.data());
             std::memset(xn.data(), 0, M * sizeof(float));
             for (int i = 0; i < M; i++) xn[M + i] = d_cur[i] - buf[M + i];
@@ -532,20 +525,16 @@ void daf_process(daf_frontend& fe, const float* mic, const float* ref,
         std::memcpy(fe.mic_ring.data() + fe.gcc_head, mic + o, M * sizeof(float));
         std::memcpy(fe.ref_ring.data() + fe.gcc_head, ref + o, M * sizeof(float));
         fe.gcc_head = (fe.gcc_head + M) % W;
-        // ref delay line (linear ring)
-        for (int i = 0; i < M; i++)
-            fe.ref_dline[(fe.ref_dpos + i) % DL] = ref[o + i];
+        // The reference delay and every write position are block-aligned.
+        std::memcpy(fe.ref_dline.data() + fe.ref_dpos, ref + o, M * sizeof(float));
         fe.n_seen += M;
         if (fe.n_seen >= W &&
             ((fe.n_seen - W) % daf_frontend::G_HOP) < M)
             gcc_update(fe);
-        // shifted ref block
-        float xs[daf_frontend::M];
-        for (int i = 0; i < M; i++) {
-            const long long idx = (long long)fe.ref_dpos + i - fe.cur_shift;
-            xs[i] = (fe.n_seen - M + i >= fe.cur_shift)
-                ? fe.ref_dline[((idx % DL) + DL) % DL] : 0.0f;
-        }
+        const size_t shift = static_cast<size_t>(fe.cur_shift);
+        const size_t position = (fe.ref_dpos + DL - shift) % DL;
+        static constexpr float silence[M] = {};
+        const float* xs = fe.n_seen - M >= fe.cur_shift ? fe.ref_dline.data() + position : silence;
         fe.ref_dpos = (fe.ref_dpos + M) % DL;
         daf_block(fe, mic + o, xs, e_out + o);
     }
@@ -555,11 +544,13 @@ void daf_process(daf_frontend& fe, const float* mic, const float* ref,
 }  // namespace
 
 // Callers own a single streaming context and supply complete 128-sample blocks.
-extern "C" void* noisetrim_localvqe_create() noexcept {
+extern "C" void* noisetrim_localvqe_create(const float* weights, size_t count) noexcept {
+    if (!weights || count != ControllerWeights::count) return nullptr;
     try {
         fft_plan(daf_frontend::NFFT);
         fft_plan(daf_frontend::G_NFFT);
         auto engine = std::make_unique<daf_frontend>();
+        std::memcpy(&engine->weights, weights, sizeof(engine->weights));
         daf_reset(*engine);
         return engine.release();
     } catch (...) {
@@ -571,12 +562,30 @@ extern "C" void noisetrim_localvqe_destroy(void* engine) noexcept {
     delete static_cast<daf_frontend*>(engine);
 }
 
-extern "C" int noisetrim_localvqe_process(
-    void* engine, const float* microphone, const float* speaker, float* output) noexcept {
+extern "C" int noisetrim_localvqe_reset(void* engine) noexcept {
     try {
-        daf_process(*static_cast<daf_frontend*>(engine), microphone, speaker, daf_frontend::M, output);
+        daf_reset(*static_cast<daf_frontend*>(engine));
         return 0;
     } catch (...) {
         return -1;
     }
 }
+
+extern "C" int noisetrim_localvqe_process(
+    void* engine, const float* microphone, const float* speaker, int samples, float* output) noexcept {
+    if (samples <= 0 || samples % daf_frontend::M != 0) return -1;
+    try {
+        daf_process(*static_cast<daf_frontend*>(engine), microphone, speaker, samples, output);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+#if defined(NOISETRIM_LOCALVQE_AVX2)
+#if defined(__clang__)
+#pragma clang attribute pop
+#else
+#pragma GCC pop_options
+#endif
+#endif

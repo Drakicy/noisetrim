@@ -1,0 +1,172 @@
+name: Release NoiseTrim
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish after both packages pass verification
+        type: boolean
+        default: false
+      notes:
+        description: Release notes in Markdown
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noisetrim-release
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libpipewire-0.3-dev
+      - name: Install Rust and cargo-about
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          tools="$RUNNER_TEMP/noisetrim-tools"
+          mkdir -p "$tools"
+          archive=cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          cd "$tools"
+          curl -fsSLo "$archive" "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$archive"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          echo "$tools/${archive%.tar.gz}" >> "$GITHUB_PATH"
+      - name: Test and package
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
+        run: |
+          cargo fetch --locked
+          cargo test --release --locked --offline
+          cargo build --release --locked --offline
+          scripts/package-linux.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: noisetrim-linux-x86_64
+          path: |
+            dist/noisetrim-*-linux-x86_64.tar.gz
+            dist/noisetrim-*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+  windows:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust and cargo-about
+        run: |
+          $toolchain = "${env:RUST_VERSION}-x86_64-pc-windows-msvc"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $tools = Join-Path $env:RUNNER_TEMP 'noisetrim-tools'
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          $name = 'cargo-about-0.9.3-x86_64-pc-windows-msvc.tar.gz'
+          $archive = Join-Path $tools $name
+          Invoke-WebRequest "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ine '9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02') {
+            throw 'cargo-about checksum mismatch'
+          }
+          tar.exe -xzf $archive -C $tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = Get-ChildItem $tools -Recurse -File -Filter cargo-about.exe | Select-Object -First 1
+          if (!$binary) { throw 'cargo-about was not in the tool archive' }
+          $binary.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build the Windows ZIP
+        run: windows/build-portable.ps1
+      - name: Test from the extracted ZIP
+        env:
+          NOISETRIM_EXTERNAL_MODELS: '1'
+          RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          $archive = Get-ChildItem dist -Filter 'noisetrim-*-windows-x64.zip'
+          if (@($archive).Count -ne 1) { throw 'Expected one Windows ZIP' }
+          $folder = Join-Path $env:RUNNER_TEMP 'NoiseTrim package test'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $folder
+          $build = cargo test --release --locked --target x86_64-pc-windows-msvc --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = $build | ForEach-Object { ConvertFrom-Json $_ } | Where-Object { $_.executable -and $_.profile.test }
+          if (!$tests) { throw 'No Windows test executables were built' }
+          foreach ($test in $tests) {
+            $exe = Join-Path $folder (Split-Path -Leaf $test.executable)
+            Copy-Item -LiteralPath $test.executable -Destination $exe
+            $process = Start-Process -FilePath $exe -WorkingDirectory $folder -NoNewWindow -Wait -PassThru
+            if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          }
+          $hash = (Get-FileHash $archive.FullName).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$($archive.FullName).sha256", "$hash  $($archive.Name)`n")
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: noisetrim-windows-x64
+          path: |
+            dist/noisetrim-*-windows-x64.zip
+            dist/noisetrim-*-windows-x64.zip.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: noisetrim-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and attach both packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH: ${{ inputs.publish }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          linux="noisetrim-$version-linux-x86_64.tar.gz"
+          windows="noisetrim-$version-windows-x64.zip"
+          cd dist
+          sha256sum --check "$linux.sha256" "$windows.sha256"
+          unzip -t "$windows"
+          binary=$(mktemp)
+          notes=$(mktemp)
+          trap 'rm -f -- "$binary" "$notes"' EXIT
+          unzip -p "$windows" noisetrim.exe > "$binary"
+          file "$binary" | grep -Eq 'PE32\+.*x86-64'
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            printf '%s\n\n' "$RELEASE_NOTES" > "$notes"
+          fi
+          printf '[Installation instructions](%s/%s/blob/%s/docs/releases.md)\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> "$notes"
+
+          if release=$(gh release view "$tag" --json isDraft,targetCommitish); then
+            jq -e --arg commit "$GITHUB_SHA" '.isDraft and .targetCommitish == $commit' <<< "$release"
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "NoiseTrim $tag" --notes-file "$notes"
+          fi
+          gh release upload "$tag" "$linux" "$linux.sha256" "$windows" "$windows.sha256" --clobber
+          if [[ "$PUBLISH" == true ]]; then
+            gh release edit "$tag" --draft=false
+          fi
