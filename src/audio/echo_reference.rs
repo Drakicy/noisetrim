@@ -18,6 +18,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct EchoReference {
     current: Option<ReferenceStream>,
+    monitor: Option<Monitor>,
     processor: Option<ReferenceProcessor>,
     next_check: Option<Instant>,
     enabled: bool,
@@ -36,57 +37,71 @@ impl EchoReference {
         if !enabled {
             // Finish the fade on the next microphone block before closing loopback.
             self.next_check = None;
+            self.monitor = None;
             return;
         }
-        let processor = self.processor.get_or_insert_with(ReferenceProcessor::new);
-        if self.next_check.is_some_and(|check| now < check) {
-            return;
+        if self.monitor.is_none() {
+            if self.next_check.is_some_and(|check| now < check) {
+                return;
+            }
+            self.next_check = Some(now + Duration::from_secs(1));
+            match Monitor::start(selected_speaker, output) {
+                Ok(monitor) => self.monitor = Some(monitor),
+                Err(err) => eprintln!("Cannot watch the playback device: {err:#}"),
+            }
         }
-        self.next_check = Some(now + Duration::from_secs(1));
-        let speaker = match selected_speaker {
-            Some(id) => device(id, false).ok(),
-            None => cpal::default_host().default_output_device(),
-        };
-        let usable = speaker.and_then(|speaker| {
-            let id = speaker.id().ok()?;
-            (supports(&id)
-                && selectable(&id, false)
-                && !output.is_some_and(|out| id.to_string() == out))
-            .then_some((speaker, id))
-        });
-        let Some((speaker, id)) = usable else {
-            self.current = None;
+        let Some(monitor) = &self.monitor else {
             return;
         };
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|stream| stream.speaker == id)
-        {
-            return;
+        match monitor.changes.try_recv() {
+            Ok(Some((stream, echo))) => {
+                self.processor
+                    .get_or_insert_with(ReferenceProcessor::new)
+                    .connect(echo);
+                self.current = Some(stream);
+            }
+            Ok(None) => self.current = None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.monitor = None;
+                self.current = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
-        self.current = None;
-        let result = ReferenceStream::open(speaker, id).and_then(|stream| {
-            processor.attach()?;
-            Ok(stream)
-        });
-        self.current = result.ok();
     }
 
     pub(super) fn capture_discontinuity(&mut self) -> Result<()> {
         if let Some(reference) = &mut self.current {
-            let queued = reference.input.slots();
-            reference.input.read_chunk(queued)?.commit_all();
+            // The ring may already contain the matching render samples for
+            // the new capture block. Re-prime by timestamp on the next read.
             reference.clock.pause()?;
+            reference.primed = false;
+        }
+        if let Some(processor) = &mut self.processor {
+            processor.microphone.clear();
+            processor.dry.clear();
+            processor.echo_mix = 0.;
+            processor.warming_up = true;
+            if let Some(echo) = &mut processor.echo {
+                echo.reset_reference();
+            }
         }
         Ok(())
     }
 
-    pub(super) fn ready(&self) -> bool {
-        self.enabled && self.current.is_some()
+    pub(super) fn status(&self) -> EchoStatus {
+        match &self.current {
+            Some(s) if self.enabled && s.clock.running => EchoStatus::Receiving,
+            Some(_) if self.enabled => EchoStatus::Waiting,
+            _ => EchoStatus::Unavailable,
+        }
     }
 
-    pub(super) fn process(&mut self, mic: &Frame) -> Option<EchoFrame> {
+    #[cfg(test)]
+    fn process(&mut self, mic: &Frame) -> Option<EchoFrame> {
+        self.process_at(mic, Instant::now())
+    }
+
+    pub(super) fn process_at(&mut self, mic: &Frame, at: Instant) -> Option<EchoFrame> {
         let processor = self.processor.get_or_insert_with(ReferenceProcessor::new);
         let target_mix = f32::from(self.enabled);
         let delay_mix = self.delay_mix.get_or_insert(target_mix);
@@ -96,12 +111,14 @@ impl EchoReference {
             .is_some_and(|reference| reference.errors.try_recv().is_ok())
         {
             self.current = None;
+            self.monitor = None;
         }
-        let reference = match self.current.as_mut().map(ReferenceStream::read).transpose() {
+        let reference = match self.current.as_mut().map(|s| s.read(at)).transpose() {
             Ok(reference) => reference.flatten(),
             Err(error) => {
                 eprintln!("Echo reference paused: {error:#}");
                 self.current = None;
+                self.monitor = None;
                 None
             }
         };
@@ -109,8 +126,9 @@ impl EchoReference {
         if !self.enabled {
             processor.echo = None;
         }
-        if processor.echo.is_none() {
+        if processor.echo.is_none() && self.current.is_some() {
             self.current = None;
+            self.monitor = None;
         }
         if self.enabled || *delay_mix > 0.0 {
             let mut input_mix = *delay_mix;
@@ -123,23 +141,92 @@ impl EchoReference {
     }
 }
 
+type Prepared = (ReferenceStream, Box<EchoCancellation>);
+
+/// The helper owns CPAL and any OS-specific stream handles for their entire
+/// lifetime. The audio worker only polls a bounded mailbox and the sample ring.
+/// Dropping the mailbox wakes the helper, including a blocked send on a switch.
+struct Monitor {
+    _stop: SyncSender<()>,
+    changes: Receiver<Option<Prepared>>,
+}
+
+impl Monitor {
+    fn start(selected: Option<&str>, output: Option<&str>) -> Result<Self> {
+        let selected = selected.map(str::to_owned);
+        let output = output.map(str::to_owned);
+        let (stop, shutdown) = mpsc::sync_channel(1);
+        let (send, changes) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("noisetrim-loopback".into())
+            .spawn(move || {
+                let mut active: Option<(DeviceId, Stream)> = None;
+                let mut failed = false;
+                loop {
+                    let target = match selected.as_deref() {
+                        Some(id) => device(id, false).ok(),
+                        None => cpal::default_host().default_output_device(),
+                    }
+                    .and_then(|speaker| {
+                        let id = speaker.id().ok()?;
+                        (supports(&id)
+                            && selectable(&id, false)
+                            && !output.as_ref().is_some_and(|out| id.to_string() == *out))
+                        .then_some((speaker, id))
+                    });
+                    if active.as_ref().map(|x| &x.0) != target.as_ref().map(|x| &x.1) {
+                        if active.take().is_some() && send.send(None).is_err() {
+                            break;
+                        }
+                        if let Some((speaker, id)) = target {
+                            match ReferenceStream::open(speaker, &id) {
+                                Ok((stream, prepared)) => {
+                                    if send.send(Some(prepared)).is_err() {
+                                        break;
+                                    }
+                                    active = Some((id, stream));
+                                    failed = false;
+                                }
+                                Err(err) => {
+                                    if !failed {
+                                        eprintln!("Cannot start speaker reference: {err:#}");
+                                    }
+                                    failed = true;
+                                }
+                            }
+                        }
+                    }
+                    if !matches!(
+                        shutdown.recv_timeout(Duration::from_secs(1)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            _stop: stop,
+            changes,
+        })
+    }
+}
+
 struct ReferenceStream {
-    _stream: Stream,
-    speaker: DeviceId,
-    input: Consumer<f32>,
+    input: Consumer<stamp::Sample>,
     errors: Receiver<()>,
     clock: ReferenceClock,
     primed: bool,
 }
 
 impl ReferenceStream {
-    fn open(speaker: Device, id: DeviceId) -> Result<Self> {
-        let (monitor, supported) = reference_device(speaker, &id)?;
+    fn open(speaker: Device, id: &DeviceId) -> Result<(Stream, Prepared)> {
+        let (monitor, supported) = reference_device(speaker, id)?;
         let rate = supported.sample_rate() as usize;
         ensure!(
             rate >= 8_000 && supported.channels() > 0,
             "Unsupported speaker reference format"
         );
+        let echo = Box::new(EchoCancellation::new()?);
         let clock = ReferenceClock::new(rate)?;
         let (producer, input) = RingBuffer::new(rate / 4);
         let (send_error, errors) = mpsc::sync_channel(1);
@@ -152,19 +239,23 @@ impl ReferenceStream {
             producer,
             send_error
         )?;
-        Ok(Self {
-            _stream: stream,
-            speaker: id,
-            input,
-            errors,
-            clock,
-            primed: false,
-        })
+        Ok((
+            stream,
+            (
+                Self {
+                    input,
+                    errors,
+                    clock,
+                    primed: false,
+                },
+                echo,
+            ),
+        ))
     }
 
-    fn read(&mut self) -> Result<Option<(Frame, bool)>> {
+    fn read(&mut self, at: Instant) -> Result<Option<(Frame, bool)>> {
         let mut render = [0.0; HOP];
-        let reconnected = self.clock.read(&mut self.input, &mut render)?;
+        let reconnected = self.clock.read(&mut self.input, &mut render, at)?;
         // A newly attached stream has no usable reference until its queue
         // is primed. Once primed, gaps still carry the previous echo tail.
         self.primed |= self.clock.running;
@@ -177,7 +268,7 @@ impl ReferenceStream {
 const ALIGNMENT_SAMPLES: usize = RATE * 25 / 1000;
 
 struct ReferenceProcessor {
-    echo: Option<EchoCancellation>,
+    echo: Option<Box<EchoCancellation>>,
     microphone: Delay,
     dry: Delay,
     echo_mix: f32,
@@ -197,15 +288,18 @@ impl ReferenceProcessor {
         }
     }
 
+    #[cfg(test)]
     fn attach(&mut self) -> Result<()> {
-        if self.echo.is_none() {
-            self.echo = Some(EchoCancellation::new()?);
-            self.echo_mix = 0.0;
-            self.disconnected_hops = 0;
-            // Prime the native microphone FIFO before selecting its output.
-            self.warming_up = true;
-        }
+        self.connect(Box::new(EchoCancellation::new()?));
         Ok(())
+    }
+
+    fn connect(&mut self, echo: Box<EchoCancellation>) {
+        self.echo = Some(echo);
+        self.echo_mix = 0.;
+        self.disconnected_hops = 0;
+        // Fill the short synthesis delay before selecting the new output.
+        self.warming_up = true;
     }
 
     fn process(&mut self, mic: &Frame, reference: Option<(Frame, bool)>) -> EchoFrame {
@@ -229,12 +323,10 @@ impl ReferenceProcessor {
         };
         let apply_aec =
             !std::mem::take(&mut self.warming_up) && (connected || self.disconnected_hops <= 3);
-        let processed = if reacquired {
-            echo.reset_reference()
-                .and_then(|()| echo.process(&render, &delayed))
-        } else {
-            echo.process(&render, &delayed)
-        };
+        if reacquired {
+            echo.reset_reference();
+        }
+        let processed = echo.process(&render, &delayed);
         let output = match processed {
             Ok(mut cleaned) => {
                 blend(&dry, &mut cleaned, &mut self.echo_mix, f32::from(apply_aec));
@@ -255,8 +347,9 @@ struct ReferenceClock {
     converter: SincFixedOut<f32>,
     scratch: Vec<f32>,
     rate: usize,
-    target: usize,
-    max_queue: usize,
+    lag: f64,
+    gap: usize,
+    next_input: Option<Instant>,
     running: bool,
     reacquire: bool,
     error: f64,
@@ -264,6 +357,15 @@ struct ReferenceClock {
 }
 
 impl ReferenceClock {
+    // At steady state the NEXT unconsumed input sample should be 21 ms
+    // older than the current mic hop. One additional half-sinc of history
+    // sits in the converter. The delayed mic itself is 25 ms old.
+    // A monitor delivering three 10 ms packets at once needs 20 ms of
+    // lead plus headroom for clock correction. This fits inside the
+    // existing 25 ms microphone delay at normal playback rates.
+    const LAG: f64 = 0.021;
+    const MAX_LAG: f64 = 0.060;
+
     fn new(rate: usize) -> Result<Self> {
         let converter =
             SincFixedOut::new(RATE as f64 / rate as f64, 1.01, sinc_parameters(), HOP, 1)?;
@@ -272,8 +374,9 @@ impl ReferenceClock {
             converter,
             scratch,
             rate,
-            target: rate * 13 / 1000,
-            max_queue: rate * 60 / 1000,
+            lag: Self::LAG,
+            gap: 0,
+            next_input: None,
             running: false,
             reacquire: true,
             error: 0.0,
@@ -284,6 +387,8 @@ impl ReferenceClock {
     fn pause(&mut self) -> Result<()> {
         self.converter.reset();
         self.running = false;
+        self.gap = 0;
+        self.next_input = None;
         self.reacquire = true;
         self.error = 0.0;
         // A missing callback changes alignment, but the reopened stream
@@ -293,39 +398,92 @@ impl ReferenceClock {
         Ok(())
     }
 
-    // Returns true on the first frame after a discontinuity. While waiting
-    // for a new reference, the caller's zero frame advances the AEC normally.
-    fn read(&mut self, input: &mut Consumer<f32>, render: &mut Frame) -> Result<bool> {
-        let available = input.slots();
-        if self.running && available > self.max_queue {
+    // Read the packet for this microphone sample, independent of how many
+    // callbacks ran before the worker woke up. Never wait for a late packet.
+    fn read(
+        &mut self,
+        input: &mut Consumer<stamp::Sample>,
+        render: &mut Frame,
+        mic: Instant,
+    ) -> Result<bool> {
+        render.fill(0.);
+        // A late packet may still contain samples whose slot was filled
+        // with zero on the last tick. Never play those samples a second time.
+        if self.gap > 0
+            && let Some(next) = self.next_input
+            && let Ok(first) = input.peek()
+        {
+            let late =
+                (stamp::seconds(next, first.time(self.rate)) * self.rate as f64).round() as usize;
+            let discard = late.min(self.gap).min(input.slots());
+            if discard > 0 {
+                input.read_chunk(discard)?.commit_all();
+            }
+        }
+        let mut age = input
+            .peek()
+            .ok()
+            .map_or(self.lag, |s| stamp::seconds(mic, s.time(self.rate)));
+        if self.running && (age - self.lag).abs() > 0.008 {
             self.pause()?;
         }
-        let count = self.converter.input_frames_next();
-        if self.running && available < count {
-            input.read_chunk(available)?.commit_all();
+        let mut count = self.converter.input_frames_next();
+        let available = input.slots();
+        let missing = count.saturating_sub(available);
+        // Bridge a short underrun with silence only in the missing portion.
+        // Leave the device rate, filter and speech state intact.
+        if self.running && missing > 0 && self.gap + missing > self.rate * 15 / 1000 {
+            self.pause()?;
+            count = self.converter.input_frames_next();
+        }
+        if !self.running && available < count {
+            return Ok(false);
+        }
+        let mut offset = age - self.lag;
+        if !self.running {
+            let history = count as f64 / self.rate as f64 - HOP as f64 / RATE as f64;
+            let discard = (((age - Self::LAG - history) * self.rate as f64).round() as usize)
+                .min(input.slots() - count);
+            if discard > 0 {
+                input.read_chunk(discard)?.commit_all();
+                age = stamp::seconds(mic, input.peek()?.time(self.rate));
+            }
+            if age < Self::LAG + history - 0.5 / self.rate as f64 {
+                return Ok(false);
+            }
+            // Some hosts deliver loopback in longer bursts. Accept a bounded
+            // older origin if that is all that has arrived. Fix the new phase
+            // once, rather than modulating the resampler on every callback.
+            self.lag = age - history;
+            if self.lag > Self::MAX_LAG {
+                input.read_chunk(count)?.commit_all();
+                return Ok(false);
+            }
+            offset = 0.;
+        }
+        let take = count.min(input.slots());
+        if take > 0 && stamp::discard_gap(input, take, self.rate)? > 0 {
             self.pause()?;
             return Ok(false);
         }
-        if !self.running {
-            let start = count + self.target;
-            if available < start {
-                return Ok(false);
-            }
-            // Start with a known amount of history even if the device
-            // delivered a large packet or the worker was stalled.
-            input.read_chunk(available - start)?.commit_all();
-            self.running = true;
-        }
-        let queued = input.slots() - count;
         let samples = &mut self.scratch[..count];
-        input.pop_entire_slice(samples)?;
+        samples[take..].fill(0.);
+        let first = if take > 0 {
+            stamp::read(input, &mut samples[..take], self.rate)?
+        } else {
+            self.next_input.unwrap_or(mic)
+        };
+        self.next_input = Some(first + stamp::duration(count, self.rate));
+        self.gap = if take == count {
+            0
+        } else {
+            self.gap + count - take
+        };
         self.converter
             .process_into_buffer(&[&*samples], std::slice::from_mut(render), None)?;
-
-        // Track the long-term queue trend. Filtering across callbacks avoids
-        // steering the ratio directly from the latest packet's arrival time.
-        let error = (queued as f64 - self.target as f64) / self.rate as f64;
-        self.error += 0.01 * (error - self.error);
+        self.running = true;
+        // Correct long-term sample clock error, ignoring short delivery bursts.
+        self.error += 0.01 * (offset - self.error);
         self.integral = (self.integral + 0.00018 * self.error).clamp(-0.002, 0.002);
         let trim = (0.25 * self.error + self.integral).clamp(-0.002, 0.002);
         self.converter
@@ -376,17 +534,24 @@ fn reference_device(_: Device, _: &DeviceId) -> Result<(Device, SupportedStreamC
 fn reference_capture<T>(
     device: &Device,
     config: StreamConfig,
-    output: Producer<f32>,
+    output: Producer<stamp::Sample>,
     errors: SyncSender<()>,
 ) -> Result<Stream>
 where
     T: SizedSample + 'static,
     f32: FromSample<T>,
 {
-    let mut capture = reference_audio(output, config.channels as usize);
+    let channels = config.channels as usize;
+    let rate = config.sample_rate as usize;
+    let mut clock = stamp::PacketClock::default();
+    let mut capture = reference_audio(output, channels);
     let stream = device.build_input_stream(
         config,
-        move |samples: &[T], _| capture(samples),
+        move |samples: &[T], info| {
+            let packet = stamp::duration(samples.len() / channels, rate);
+            let start = clock.start(Instant::now(), stamp::age(info), packet);
+            capture(samples, start)
+        },
         move |error| {
             if !matches!(
                 error.kind(),
@@ -401,19 +566,21 @@ where
     Ok(stream)
 }
 
-fn reference_audio<T>(mut output: Producer<f32>, channels: usize) -> impl FnMut(&[T]) + Send
+fn reference_audio<T>(
+    mut output: Producer<stamp::Sample>,
+    channels: usize,
+) -> impl FnMut(&[T], Instant) + Send
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    // LocalVQE uses one reference channel. Downmix before buffering and resampling.
-    move |samples| {
+    // Downmix before buffering and resampling. The timestamp is for sample zero.
+    move |samples, start| {
         let frames = samples.chunks_exact(channels);
         let count = output.slots().min(frames.len());
-        if let Ok(mut chunk) = output.write_chunk(count) {
-            let (head, tail) = chunk.as_mut_slices();
-            for (destination, samples) in head.iter_mut().chain(tail).zip(frames) {
-                *destination = samples
+        if let Ok(chunk) = output.write_chunk_uninit(count) {
+            chunk.fill_from_iter(frames.enumerate().map(|(i, samples)| {
+                let value = samples
                     .iter()
                     .map(|sample| {
                         let sample = sample.to_sample::<f32>();
@@ -425,8 +592,8 @@ where
                     })
                     .sum::<f32>()
                     / channels as f32;
-            }
-            chunk.commit_all();
+                stamp::Sample::new(value, start, i)
+            }));
         }
     }
 }
@@ -450,9 +617,12 @@ mod tests {
     fn downmix_clamps_input_and_handles_nonfinite_samples() -> Result<()> {
         let (output, mut input) = RingBuffer::new(4);
         let mut capture = reference_audio(output, 2);
-        capture(&[2.0_f32, -0.5, f32::NAN, -2.0, 0.75, f32::INFINITY]);
+        capture(
+            &[2.0_f32, -0.5, f32::NAN, -2.0, 0.75, f32::INFINITY],
+            Instant::now(),
+        );
         let mut mixed = [0.0; 3];
-        input.pop_entire_slice(&mut mixed)?;
+        stamp::read(&mut input, &mut mixed, RATE)?;
         assert_eq!(mixed, [0.25, -0.5, 0.375]);
         Ok(())
     }
@@ -709,7 +879,9 @@ mod tests {
             let mut left = ReferenceClock::new(rate)?;
             let mut right = ReferenceClock::new(rate)?;
             let mut resets = 0;
+            let start = Instant::now();
             for hop in 0..24 {
+                let at = start + Duration::from_millis(hop as u64 * 10);
                 // Three missing 10 ms packets force a reference restart.
                 if !(8..11).contains(&hop) {
                     let samples = |frequency: f32, gain: f32| -> Vec<f32> {
@@ -727,21 +899,267 @@ mod tests {
                             .zip(&b)
                             .flat_map(|(&a, &b)| [a, b])
                             .collect::<Vec<_>>(),
+                        at,
                     );
-                    left_output.push_entire_slice(&a)?;
-                    right_output.push_entire_slice(&b)?;
+                    for i in 0..chunk {
+                        left_output.push(stamp::Sample::new(a[i], at, i)).unwrap();
+                        right_output.push(stamp::Sample::new(b[i], at, i)).unwrap();
+                    }
                 }
                 let (mut mixed, mut a, mut b) = ([0.0; HOP], [0.0; HOP], [0.0; HOP]);
-                let reset = mono.read(&mut mixed_input, &mut mixed)?;
+                let reset = mono.read(&mut mixed_input, &mut mixed, at)?;
                 resets += usize::from(reset);
-                assert_eq!(reset, left.read(&mut left_input, &mut a)?);
-                assert_eq!(reset, right.read(&mut right_input, &mut b)?);
+                assert_eq!(reset, left.read(&mut left_input, &mut a, at)?);
+                assert_eq!(reset, right.read(&mut right_input, &mut b, at)?);
                 for i in 0..HOP {
                     assert!((mixed[i] - (a[i] + b[i]) * 0.5).abs() < 1e-6);
                 }
             }
             assert_eq!(resets, 2);
         }
+        Ok(())
+    }
+    fn fill_input(
+        tx: &mut Producer<stamp::Sample>,
+        origin: Instant,
+        from: usize,
+        to: usize,
+        rate: usize,
+    ) -> Result<()> {
+        tx.write_chunk_uninit(to - from)?.fill_from_iter(
+            (from..to).map(|i| stamp::Sample::new((i % rate) as f32 / rate as f32, origin, i)),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reference_uses_capture_time_even_when_worker_wakes_late() -> Result<()> {
+        for rate in [44_100, 48_000, 96_000] {
+            let origin = Instant::now();
+            let mut clocks = [ReferenceClock::new(rate)?, ReferenceClock::new(rate)?];
+            let mut rings = [RingBuffer::new(rate / 4), RingBuffer::new(rate / 4)];
+            let mut sent = [0; 2];
+            let mut restarts = 0;
+            for hop in 0..200 {
+                let t = origin + stamp::duration(hop * HOP, RATE);
+                // Simulate the worker processing a backlog of mic hops with
+                // substantially newer render samples already in the ring.
+                let mut out = [[0.; HOP]; 2];
+                for i in 0..2 {
+                    let (tx, rx) = &mut rings[i];
+                    let next = if i == 0 {
+                        hop + 1
+                    } else {
+                        (hop / 5 + 1) * 5 + 3
+                    };
+                    let end = next * (rate / 100);
+                    fill_input(tx, origin, sent[i], end, rate)?;
+                    sent[i] = end;
+                    let reset = clocks[i].read(rx, &mut out[i], t)?;
+                    restarts += usize::from(reset);
+                }
+                assert_eq!(
+                    out[0], out[1],
+                    "callback order changed samples at {rate} Hz, hop {hop}"
+                );
+                if hop > 3 {
+                    assert!(clocks.iter().all(|c| c.running));
+                    let expected = ((hop as f64 * 0.01 - clocks[0].lag - 48. / rate as f64)
+                        .rem_euclid(1.)) as f32;
+                    if expected > 0.005 && expected < 0.995 {
+                        assert!(
+                            (out[0][0] - expected).abs() < 0.0002,
+                            "timestamp {expected}, sample {}",
+                            out[0][0]
+                        );
+                    }
+                }
+            }
+            assert_eq!(restarts, 2);
+            assert!(clocks.iter().all(|c| c.integral.abs() < 1e-6));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn three_hop_loopback_bursts_match_on_time_delivery() -> Result<()> {
+        for rate in [44_100, 48_000, 96_000] {
+            let origin = Instant::now();
+            let step = rate / 100;
+            let mut clocks = [ReferenceClock::new(rate)?, ReferenceClock::new(rate)?];
+            let mut queues = [RingBuffer::new(rate / 4), RingBuffer::new(rate / 4)];
+            let mut sent = [0; 2];
+            for i in 0..180 {
+                let t = origin + stamp::duration(i * HOP, RATE);
+                let mut reference = [[0.; HOP]; 2];
+                for j in 0..2 {
+                    let end = if j == 0 { i + 1 } else { (i + 1) / 3 * 3 } * step;
+                    let (tx, rx) = &mut queues[j];
+                    fill_input(tx, origin, sent[j], end, rate)?;
+                    sent[j] = end;
+                    let reset = clocks[j].read(rx, &mut reference[j], t)?;
+                    assert_eq!(reset, i == 3);
+                    assert_eq!(clocks[j].gap, 0);
+                }
+                assert_eq!(reference[0], reference[1], "{rate} Hz, hop {i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sustained_late_packets_do_not_starve_or_replay_stale_audio() -> Result<()> {
+        let origin = Instant::now();
+        for late in [0, 1, 2, 3, 4] {
+            let mut clock = ReferenceClock::new(RATE)?;
+            let (mut tx, mut rx) = RingBuffer::new(RATE / 4);
+            let mut restarts = 0;
+            for i in 0..80 {
+                let mic = origin + stamp::duration(i * HOP, RATE);
+                if i >= late {
+                    fill_input(
+                        &mut tx,
+                        origin,
+                        (i - late) * HOP,
+                        (i - late + 1) * HOP,
+                        RATE,
+                    )?;
+                }
+                let mut r = [0.; HOP];
+                restarts += usize::from(clock.read(&mut rx, &mut r, mic)?);
+                if i > late + 3 {
+                    assert!(clock.running, "starved with {} ms arrival gap", late * 10);
+                    let age = i as f32 / 100. - r[0];
+                    assert!((0.012..=0.060).contains(&age), "{age}");
+                }
+            }
+            assert_eq!(restarts, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_short_callback_keeps_the_filter_and_skips_delayed_samples() -> Result<()> {
+        let origin = Instant::now();
+        let mut clock = ReferenceClock::new(RATE)?;
+        let (mut tx, mut rx) = RingBuffer::new(RATE / 4);
+        let mut sent = 0;
+        let mut resets = 0;
+        for i in 0..70 {
+            let mic = origin + stamp::duration(i * HOP, RATE);
+            let end = if i == 20 {
+                i * HOP + clock.converter.input_frames_next()
+                    - ((clock.lag * RATE as f64).round() as usize)
+                    - 15
+            } else {
+                (i + 1) * HOP
+            };
+            // Mimic a delayed reference callback by withholding part of
+            // a delivery, then catching up all at once.
+            let end = if (18..=19).contains(&i) {
+                18 * HOP + 40
+            } else {
+                end
+            };
+            fill_input(&mut tx, origin, sent, end, RATE)?;
+            sent = end;
+            let mut r = [0.; HOP];
+            resets += usize::from(clock.read(&mut rx, &mut r, mic)?);
+            if i >= 22 {
+                let expected = i as f32 / 100. - ReferenceClock::LAG as f32 - 48. / RATE as f32;
+                assert!(
+                    (r[0] - expected).abs() < 0.00005,
+                    "{i} {} != {expected}",
+                    r[0]
+                );
+            }
+        }
+        assert_eq!(resets, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_start_and_future_packets_wait_without_consuming() -> Result<()> {
+        let t = Instant::now();
+        let mut clock = ReferenceClock::new(RATE)?;
+        let (mut tx, mut rx) = RingBuffer::new(RATE / 4);
+        let mut render = [0.7; HOP];
+        fill_input(&mut tx, t, 0, HOP, RATE)?;
+        assert!(!clock.read(&mut rx, &mut render, t + Duration::from_millis(25))?);
+        assert_eq!(rx.slots(), HOP);
+        assert_eq!(render, [0.; HOP]);
+        fill_input(&mut tx, t, HOP, 2 * HOP, RATE)?;
+        assert!(!clock.read(&mut rx, &mut render, t)?);
+        assert_eq!(rx.slots(), 2 * HOP);
+        assert!(clock.read(&mut rx, &mut render, t + Duration::from_millis(25))?);
+        Ok(())
+    }
+
+    #[test]
+    fn sample_clock_trim_tracks_opposite_directions_without_restarting() -> Result<()> {
+        for rate in [44_100, 48_000, 96_000] {
+            for ppm in [-350., 350.] {
+                let actual = rate as f64 * (1. + ppm * 1e-6);
+                let mut clock = ReferenceClock::new(rate)?;
+                let origin = Instant::now();
+                let (mut tx, mut rx) = RingBuffer::new(rate / 4);
+                let mut sent = 0;
+                let mut resets = 0;
+                for i in 0..3200 {
+                    let now = origin + stamp::duration(i * HOP, RATE);
+                    let end = (((i + 1) as f64 * 0.01) * actual).floor() as usize;
+                    let at = origin + Duration::from_secs_f64(sent as f64 / actual);
+                    tx.write_chunk_uninit(end - sent)?
+                        .fill_from_iter((0..end - sent).map(|i| stamp::Sample::new(0.25, at, i)));
+                    sent = end;
+                    let mut r = [0.; HOP];
+                    resets += usize::from(clock.read(&mut rx, &mut r, now)?);
+                    if i > 10 {
+                        assert!((r[0] - 0.25).abs() < 0.001);
+                        assert!(rx.slots() < rate / 20);
+                    }
+                }
+                assert_eq!(resets, 1);
+                assert!(
+                    (clock.integral - ppm * 1e-6).abs() < 80e-6,
+                    "{rate} Hz, {ppm} ppm, trim {}",
+                    clock.integral
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_capture_does_not_replay_stale_microphone_or_render() -> Result<()> {
+        let t = Instant::now();
+        let (mut tx, rx) = RingBuffer::new(RATE / 4);
+        fill_input(&mut tx, t, 0, HOP * 4, RATE)?;
+        let mut processor = ReferenceProcessor::new();
+        processor.attach()?;
+        let mut state = EchoReference {
+            enabled: true,
+            processor: Some(processor),
+            current: Some(ReferenceStream {
+                input: rx,
+                errors: mpsc::channel().1,
+                clock: ReferenceClock::new(RATE)?,
+                primed: false,
+            }),
+            ..Default::default()
+        };
+        state.process_at(&[0.4; HOP], t + Duration::from_millis(25));
+        assert_eq!(state.status(), EchoStatus::Receiving);
+        state.capture_discontinuity()?;
+        assert_eq!(state.status(), EchoStatus::Waiting);
+        for i in 0..5 {
+            let f = state
+                .process_at(&[0.; HOP], t + Duration::from_millis(200 + i * 10))
+                .unwrap();
+            assert_eq!(f.output, [0.; HOP]);
+            assert_eq!(f.input, f.output);
+        }
+        assert_eq!(state.current.unwrap().input.slots(), 0);
         Ok(())
     }
 }

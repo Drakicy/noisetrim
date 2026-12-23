@@ -40,6 +40,10 @@ impl Converter {
         Ok(&self.output[..written])
     }
 
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+
     pub fn trim(&mut self, relative: f64) -> Result<()> {
         self.inner.set_resample_ratio_relative(relative, true)?;
         Ok(())

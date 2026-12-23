@@ -1,0 +1,10 @@
+# NoiseTrim echo model
+
+The adaptive filter and recurrent residual suppressor in this directory were developed for NoiseTrim. The model runs locally on the CPU at 48 kHz and uses 10 ms blocks. It has a shared encoder for 24 features per band, a 128-unit GRU, a local speech activity head and a residual mask head with neighboring-band context. It has 248,874 learned parameters. The activity target uses local energy relative to the speech level in each training sequence. Training combines binary cross-entropy with a speech-weighted mask loss.
+
+`weights.f32` contains little-endian float32 parameters exported from PyTorch. The SHA-256 digest is `4b0fd5f6c4b8d0b89b896387d28a3f9e9487d4cc04fabad23a813ed3b0b3b3db`. Windows portable builds use the historical archive name `resources/localvqe-weights.f32` for updater compatibility. The runtime verifies both size and digest.
+
+Training used cropped, scaled and mixed speech, simulated rooms, speaker distortion, and recorded microphone and playback pairs. Each of the 3,648 examples is eight seconds long. We reserved 304 for validation. The selected checkpoint was epoch 10 of 16. No training recordings are in this model file.
+
+- CSTR VCTK Corpus v0.92 by Junichi Yamagishi, Christophe Veaux and Kirsten MacDonald, University of Edinburgh. [Dataset](https://doi.org/10.7488/ds/2645) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · [Mirror](https://huggingface.co/datasets/humanify/vctk/tree/99d29e6b08cccd11306f2d8dbb85433602912308).
+- [Microsoft AEC Challenge](https://github.com/microsoft/AEC-Challenge/tree/8f861f0f8ffca26a3d1d16f17f2594ea89abe7ac), including resampled 16 kHz training recordings and a subset of the public ICASSP 2022 recordings used for training and development. The public 2023 evaluation recordings were excluded from training and model selection. See the [dataset terms and citations](https://github.com/microsoft/AEC-Challenge/blob/8f861f0f8ffca26a3d1d16f17f2594ea89abe7ac/README.md#dataset-licenses) for the applicable source licenses.

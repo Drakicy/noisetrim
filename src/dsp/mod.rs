@@ -1,7 +1,6 @@
 pub mod butterworth;
 mod dpdfnet;
 pub(crate) mod echo;
-mod output_average;
 mod output_gain;
 
 use anyhow::Result;
@@ -9,7 +8,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use self::{butterworth::HighPass, output_gain::OutputGain};
 pub(crate) use dpdfnet::Denoiser;
-pub(crate) use output_average::OutputAverage;
 
 pub const RATE: usize = 48_000;
 pub const HOP: usize = 480;
@@ -142,6 +140,11 @@ impl Delay {
             samples: vec![0.0; samples],
             next: 0,
         }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.samples.fill(0.);
+        self.next = 0;
     }
 
     pub(crate) fn push(&mut self, mut input: Frame) -> Frame {

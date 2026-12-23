@@ -18,7 +18,7 @@ cp -a noisetrim-1.3.2-linux-x86_64/. "$HOME/.local/"
 
 The application-menu entry runs `noisetrim` from `PATH`. Include `~/.local/bin` in your desktop session’s `PATH` when using that entry.
 
-To prepare the files locally, build and test on Ubuntu 24.04 with the Rust version in the [build workflow](../.github/workflows/ci.yml). Install a C++17 compiler, `libasound2-dev`, `libpipewire-0.3-dev`, `pkg-config`, and [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3) on the build machine. Run from the repository root.
+To prepare the files locally, build and test on Ubuntu 24.04 with the Rust version in the [build workflow](../.github/workflows/ci.yml). Install a C compiler with GNU C11 support, `libasound2-dev`, `libpipewire-0.3-dev`, `pkg-config`, and [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3) on the build machine. Run from the repository root.
 
 ```bash
 cargo fetch --locked
@@ -46,3 +46,7 @@ windows/build-portable.ps1
 The build workflows use GitHub-hosted runners and GitHub’s built-in workflow token. GitHub Actions sets `GITHUB_REPOSITORY` to the repository that builds the app. NoiseTrim uses that repository for update checks and downloads. For local builds it defaults to `Drakicy/NoiseTrim`. Set `GITHUB_REPOSITORY` to `OWNER/REPOSITORY` before building locally for a different repository.
 
 **Update now** uses the release archive and the matching `.sha256` asset. Publish both assets together for each platform. Windows updates replace the executable and its resources after the previous instance exits. The settings file stays in the installation folder. Install the first ZIP with the flat `resources` layout manually if upgrading from a standalone executable or v1.3.0. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install a build from that repository manually once to switch future update checks to it.
+
+### Echo model in the Windows ZIP
+
+The updater in NoiseTrim 1.3.x expects a ZIP member named `resources/localvqe-weights.f32`. The packaging script writes the current [NoiseTrim echo model](../src/dsp/echo/SOURCE.md) to that path. Its size and SHA-256 digest are verified by the application. Keep the executable and its model together when testing an update. Copying an older model under that filename will cause the application to continue on the aligned microphone path without echo cancellation.

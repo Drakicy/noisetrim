@@ -3,6 +3,7 @@ use std::{
     ptr, slice,
     sync::mpsc::{self, SyncSender},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -11,10 +12,10 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0},
         Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioCaptureClient, IAudioClient, IAudioClient3,
-            IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-            WAVEFORMATEXTENSIBLE,
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioCaptureClient,
+            IAudioClient, IAudioClient3, IAudioClock, IAudioRenderClient, IMMDeviceEnumerator,
+            MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
         },
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
@@ -45,7 +46,7 @@ impl Direction {
     }
 }
 
-type Capture = Box<dyn FnMut(&[f32]) + Send>;
+type Capture = Box<dyn FnMut(&[f32], Option<Duration>) + Send>;
 type Playback = Box<dyn FnMut(&mut [f32]) + Send>;
 
 enum Callback {
@@ -114,7 +115,10 @@ impl LowLatencyStream {
         self.period
     }
 
-    pub fn capture(mut self, callback: impl FnMut(&[f32]) + Send + 'static) -> Result<Self> {
+    pub fn capture(
+        mut self,
+        callback: impl FnMut(&[f32], Option<Duration>) + Send + 'static,
+    ) -> Result<Self> {
         self.install(Callback::Capture(Box::new(callback)))?;
         Ok(self)
     }
@@ -197,25 +201,49 @@ impl EndpointStream {
         let events = [handle(stop), handle(&self.ready)];
         match (&self.service, callback) {
             (Service::Capture(client), Callback::Capture(mut capture)) => {
+                let clock: Option<IAudioClock> = unsafe { self.client.GetService().ok() };
                 let silence = vec![0.0; self.frames as usize * self.channels];
                 while wait(&events)? {
                     while unsafe { client.GetNextPacketSize()? } != 0 {
                         let (mut data, mut frames, mut flags) = (ptr::null_mut(), 0, 0);
+                        let mut first = 0;
                         unsafe {
-                            client.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?
+                            client.GetBuffer(
+                                &mut data,
+                                &mut frames,
+                                &mut flags,
+                                None,
+                                Some(&mut first),
+                            )?
                         };
+                        // GetBuffer and IAudioClock both report QPC time in 100 ns units.
+                        let age = clock.as_ref().and_then(|clock| {
+                            if first == 0
+                                || flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0
+                            {
+                                return None;
+                            }
+                            let (mut pos, mut now) = (0, 0);
+                            unsafe { clock.GetPosition(&mut pos, Some(&mut now)) }.ok()?;
+                            Some(Duration::from_nanos(
+                                now.checked_sub(first)?.checked_mul(100)?,
+                            ))
+                        });
                         let len = frames as usize * self.channels;
                         if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                             // A packet fits within the endpoint buffer.
                             if let Some(packet) = silence.get(..len) {
-                                capture(packet);
+                                capture(packet, age);
                             } else {
                                 unsafe { client.ReleaseBuffer(frames)? };
                                 anyhow::bail!("Capture packet exceeded the endpoint buffer");
                             }
                         } else {
                             // WASAPI owns this packet until ReleaseBuffer.
-                            capture(unsafe { slice::from_raw_parts(data.cast::<f32>(), len) });
+                            capture(
+                                unsafe { slice::from_raw_parts(data.cast::<f32>(), len) },
+                                age,
+                            );
                         }
                         unsafe { client.ReleaseBuffer(frames)? };
                     }

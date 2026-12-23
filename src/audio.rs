@@ -4,6 +4,7 @@ mod listener_pair;
 #[cfg(native_pipewire)]
 mod pipewire;
 mod playback_queue;
+mod stamp;
 #[cfg(target_os = "linux")]
 mod virtual_mic;
 #[cfg(target_os = "windows")]
@@ -34,7 +35,7 @@ use playback_queue::GraphLead;
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
-    dsp::{FLOOR_DB, Frame, HOP, Levels, OutputAverage, Params, Pipeline, RATE, db_from_power},
+    dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
     resample::{Converter, Drift},
 };
 
@@ -303,11 +304,20 @@ impl Controls {
     }
 }
 
+/// Playback capture status. A silent or idle device can be open before
+/// the first loopback packet arrives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum EchoStatus {
+    Unavailable,
+    Waiting,
+    Receiving,
+}
+
 struct Meters {
     enabled: AtomicBool,
     output: AtomicU32,
-    average_output: AtomicU32,
-    echo_reference_ready: AtomicBool,
+    echo_status: AtomicU32,
     underruns: AtomicU32,
     input_dropped: AtomicU32,
     output_dropped: AtomicU32,
@@ -322,8 +332,7 @@ impl Meters {
         Self {
             enabled: AtomicBool::new(true),
             output: AtomicU32::new(FLOOR_DB.to_bits()),
-            average_output: AtomicU32::new(FLOOR_DB.to_bits()),
-            echo_reference_ready: AtomicBool::new(false),
+            echo_status: AtomicU32::new(EchoStatus::Unavailable as u32),
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
             output_dropped: AtomicU32::new(0),
@@ -336,7 +345,6 @@ impl Meters {
 
     fn clear_levels(&self) {
         self.output.store(FLOOR_DB.to_bits(), Relaxed);
-        self.average_output.store(FLOOR_DB.to_bits(), Relaxed);
     }
 }
 
@@ -493,10 +501,6 @@ impl Session {
         f32::from_bits(self.meters.output.load(Relaxed))
     }
 
-    pub fn average_output_db(&self) -> f32 {
-        f32::from_bits(self.meters.average_output.load(Relaxed))
-    }
-
     pub fn set_metering(&self, enabled: bool) {
         if self.meters.enabled.swap(enabled, Relaxed) && !enabled {
             self.meters.clear_levels();
@@ -504,7 +508,15 @@ impl Session {
     }
 
     pub fn echo_reference_ready(&self) -> bool {
-        self.meters.echo_reference_ready.load(Relaxed)
+        self.echo_status() == EchoStatus::Receiving
+    }
+
+    pub fn echo_status(&self) -> EchoStatus {
+        match self.meters.echo_status.load(Relaxed) {
+            v if v == EchoStatus::Receiving as u32 => EchoStatus::Receiving,
+            v if v == EchoStatus::Waiting as u32 => EchoStatus::Waiting,
+            _ => EchoStatus::Unavailable,
+        }
     }
 
     pub fn dropouts(&self) -> Dropouts {
@@ -587,7 +599,9 @@ impl Worker {
     fn set_state(&mut self, state: State) {
         if self.state != state {
             if state != State::Running {
-                self.meters.echo_reference_ready.store(false, Relaxed);
+                self.meters
+                    .echo_status
+                    .store(EchoStatus::Unavailable as u32, Relaxed);
             }
             self.state = state;
             self.report(Message::State(state));
@@ -703,8 +717,8 @@ impl Worker {
                         |audio| streams.output.write(audio),
                     );
                     self.meters
-                        .echo_reference_ready
-                        .store(streams.echo.ready(), Relaxed);
+                        .echo_status
+                        .store(streams.echo.status() as u32, Relaxed);
                     result
                 });
                 match processed {
@@ -1085,14 +1099,15 @@ impl Output {
 
 struct Active {
     _capture: AudioStream,
-    input: Consumer<f32>,
+    input: Consumer<stamp::Sample>,
     errors: Receiver<anyhow::Error>,
     pipeline: Pipeline,
-    output_average: Option<OutputAverage>,
     input_converter: Option<Converter>,
     input_buffer: Vec<f32>,
     frame: Frame,
     fill: usize,
+    frame_time: Option<Instant>,
+    input_clock: stamp::CaptureClock,
     input_rate: usize,
     hop_count: usize,
 }
@@ -1128,11 +1143,12 @@ impl Active {
             input: capture_rx,
             errors,
             pipeline,
-            output_average: None,
             input_converter,
             input_buffer: vec![0.0; input_chunk],
             frame: [0.0; HOP],
             fill: 0,
+            frame_time: None,
+            input_clock: stamp::CaptureClock::default(),
             input_rate,
             hop_count: 0,
         })
@@ -1148,20 +1164,32 @@ impl Active {
         let (capture_tx, capture_rx) = RingBuffer::new(RATE / 4);
         let (_error_tx, errors) = mpsc::sync_channel(2);
         meters.capture_quantum.store(0, Relaxed);
-        let stream = source.capture(input, capture_audio(capture_tx, meters, 1))?;
+        let mut callback = capture_audio(capture_tx, meters, 1, RATE);
+        let stream = source.capture(input, move |samples| callback(samples, None))?;
         Ok(Self {
             _capture: AudioStream::PipeWireCapture { stream },
             input: capture_rx,
             errors,
             pipeline,
-            output_average: None,
             input_converter: None,
             input_buffer: vec![0.0; HOP],
             frame: [0.0; HOP],
             fill: 0,
+            frame_time: None,
+            input_clock: stamp::CaptureClock::default(),
             input_rate: RATE,
             hop_count: 0,
         })
+    }
+
+    fn reset_capture(&mut self, echo: &mut echo_reference::EchoReference) -> Result<()> {
+        self.fill = 0;
+        self.frame_time = None;
+        self.input_clock = stamp::CaptureClock::default();
+        if let Some(converter) = &mut self.input_converter {
+            converter.reset();
+        }
+        echo.capture_discontinuity()
     }
 
     fn tick(
@@ -1185,43 +1213,51 @@ impl Active {
             let excess = backlog - keep;
             self.input.read_chunk(excess)?.commit_all();
             meters.input_dropped.fetch_add(excess as u32, Relaxed);
-            echo.capture_discontinuity()?;
+            self.reset_capture(echo)?;
         }
-        if self.input.slots() < self.input_buffer.len() {
+        let count = self.input_buffer.len();
+        if self.input.slots() < count {
             return Ok(false);
         }
-
-        self.input.pop_entire_slice(&mut self.input_buffer)?;
+        let discarded = stamp::discard_gap(&mut self.input, count, self.input_rate)?;
+        if discarded > 0 {
+            meters.input_dropped.fetch_add(discarded as u32, Relaxed);
+            self.reset_capture(echo)?;
+            return Ok(true);
+        }
+        let at = stamp::read(&mut self.input, &mut self.input_buffer, self.input_rate)?;
+        if self.input_clock.gap(at) {
+            self.reset_capture(echo)?;
+        }
         let mut samples = if let Some(converter) = &mut self.input_converter {
             converter.run(&self.input_buffer)?
         } else {
             self.input_buffer.as_slice()
         };
 
+        let at = self
+            .input_clock
+            .convert(at, count, self.input_rate, samples.len());
+        let mut offset = 0;
         while !samples.is_empty() {
+            if self.fill == 0 {
+                self.frame_time = Some(at + stamp::duration(offset, RATE));
+            }
             let take = (HOP - self.fill).min(samples.len());
             self.frame[self.fill..self.fill + take].copy_from_slice(&samples[..take]);
             self.fill += take;
+            offset += take;
             samples = &samples[take..];
             if self.fill == HOP {
                 self.hop_count = (self.hop_count + 1) % 5;
-                let metering = meters.enabled.load(Relaxed);
-                let measure = self.hop_count == 0 && metering;
+                let measure = self.hop_count == 0 && meters.enabled.load(Relaxed);
                 let (audio, levels) =
                     self.pipeline
                         .process_frame(&self.frame, params, measure, |filtered| {
-                            echo.process(filtered)
+                            echo.process_at(filtered, self.frame_time.expect("timestamped capture"))
                         })?;
                 self.fill = 0;
                 send(&audio)?;
-                if metering {
-                    let average = self.output_average.get_or_insert_with(OutputAverage::new);
-                    meters
-                        .average_output
-                        .store(average.push(&audio).to_bits(), Relaxed);
-                } else if self.output_average.take().is_some() {
-                    meters.average_output.store(FLOOR_DB.to_bits(), Relaxed);
-                }
                 if measure {
                     let _ = telemetry.push(levels);
                 }
@@ -1273,7 +1309,7 @@ fn open_capture(
     device: &Device,
     config: StreamConfig,
     format: SampleFormat,
-    output: Producer<f32>,
+    output: Producer<stamp::Sample>,
     meters: Arc<Meters>,
     errors: SyncSender<anyhow::Error>,
 ) -> Result<AudioStream> {
@@ -1283,7 +1319,7 @@ fn open_capture(
         && let Some(stream) =
             LowLatencyStream::open(id, &config, Direction::Capture, errors.clone())
     {
-        let callback = capture_audio(output, meters, config.channels as usize);
+        let callback = capture_audio(output, meters, config.channels as usize, RATE);
         return Ok(AudioStream::LowLatency {
             _stream: stream.capture(callback)?,
         });
@@ -1340,7 +1376,7 @@ fn report_error(
 fn capture<T>(
     device: &Device,
     config: StreamConfig,
-    output: Producer<f32>,
+    output: Producer<stamp::Sample>,
     meters: Arc<Meters>,
     errors: SyncSender<anyhow::Error>,
 ) -> Result<AudioStream>
@@ -1348,10 +1384,15 @@ where
     T: SizedSample + 'static,
     f32: FromSample<T>,
 {
-    let mut callback = capture_audio(output, meters.clone(), config.channels as usize);
+    let mut callback = capture_audio(
+        output,
+        meters.clone(),
+        config.channels as usize,
+        config.sample_rate as usize,
+    );
     let stream = device.build_input_stream(
         config,
-        move |data: &[T], _| callback(data),
+        move |data: &[T], info| callback(data, stamp::age(info)),
         move |error| report_error(error, "Microphone", &meters, &errors),
         Some(Duration::from_secs(2)),
     )?;
@@ -1360,36 +1401,33 @@ where
 }
 
 fn capture_audio<T>(
-    mut output: Producer<f32>,
+    mut output: Producer<stamp::Sample>,
     meters: Arc<Meters>,
     channels: usize,
-) -> impl FnMut(&[T]) + Send
+    rate: usize,
+) -> impl FnMut(&[T], Option<Duration>) + Send
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let worker = thread::current();
-    move |data| {
+    let mut clock = stamp::PacketClock::default();
+    move |data, age| {
         let frames = data.len() / channels;
+        let start = clock.start(Instant::now(), age, stamp::duration(frames, rate));
         meters.capture_frames.fetch_add(frames as u32, Relaxed);
         let take = output.slots().min(frames);
         meters.capture_quantum.fetch_max(frames as u32, Relaxed);
-        if let Ok(mut chunk) = output.write_chunk(take) {
-            let (first, second) = chunk.as_mut_slices();
-            for (destination, frame) in first
-                .iter_mut()
-                .chain(second)
-                .zip(data.chunks_exact(channels))
-            {
+        if let Ok(chunk) = output.write_chunk_uninit(take) {
+            chunk.fill_from_iter(data.chunks_exact(channels).enumerate().map(|(i, frame)| {
                 let sum: f64 = frame
                     .iter()
                     .map(|s| s.to_sample::<f32>())
                     .filter(|s| s.is_finite())
                     .map(f64::from)
                     .sum();
-                *destination = (sum / channels as f64).clamp(-1.0, 1.0) as f32;
-            }
-            chunk.commit_all();
+                stamp::Sample::new((sum / channels as f64).clamp(-1.0, 1.0) as f32, start, i)
+            }));
             worker.unpark();
         }
         if frames > take {

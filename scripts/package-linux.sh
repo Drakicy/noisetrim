@@ -24,8 +24,7 @@ install -Dm644 assets/noisetrim.png "$package/share/icons/hicolor/256x256/apps/n
 install -Dm644 LICENSE "$licenses/NoiseTrim-MIT.txt"
 install -Dm644 src/dsp/dpdfnet/LICENSE-Apache "$licenses/DPDFNet-Apache-2.0.txt"
 install -Dm644 src/dsp/dpdfnet/SOURCE.md "$licenses/DPDFNet-source.md"
-install -Dm644 src/dsp/localvqe/LICENSE-Apache "$licenses/LocalVQE-Apache-2.0.txt"
-install -Dm644 src/dsp/localvqe/SOURCE.md "$licenses/LocalVQE-source.md"
+install -Dm644 src/dsp/echo/SOURCE.md "$licenses/Echo-cancellation-source.md"
 cargo about generate --fail --offline --locked --target x86_64-unknown-linux-gnu \
     -o "$licenses/THIRD-PARTY-NOTICES.txt" scripts/notices.hbs
 

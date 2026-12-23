@@ -10,7 +10,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(noisetrim_external_models)");
     println!("cargo:rustc-check-cfg=cfg(native_pipewire)");
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Find Cargo's target OS");
-    build_localvqe();
     if target_os == "linux" {
         build_native_pipewire();
     }
@@ -43,56 +42,6 @@ fn main() {
     embed_resource::compile_for("assets/noisetrim.rc", ["noisetrim"], embed_resource::NONE)
         .manifest_required()
         .expect("Embed NoiseTrim resources in the Windows executable");
-}
-
-fn build_localvqe() {
-    let source = Path::new("src/dsp/localvqe");
-    println!("cargo:rerun-if-changed={}", source.display());
-    let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .std("c++17")
-        .opt_level(3)
-        .flag_if_supported("-ffp-contract=off")
-        .file(source.join("adaptive_filter.cpp"));
-    let windows_gnu = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu");
-    if windows_gnu {
-        build.cpp_link_stdlib_static(true);
-        let compiler = build.get_compiler();
-        for lib in ["libstdc++.a", "libwinpthread.a"] {
-            let output = compiler
-                .to_command()
-                .arg(format!("-print-file-name={lib}"))
-                .output()
-                .expect("Find the Windows C++ runtime archive");
-            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-            assert!(
-                output.status.success() && path.is_file(),
-                "Cannot locate {lib}"
-            );
-            println!(
-                "cargo:rustc-link-search=native={}",
-                path.parent().unwrap().display()
-            );
-        }
-    }
-    println!("cargo:rustc-check-cfg=cfg(native_localvqe_avx2)");
-    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
-        && !build.get_compiler().is_like_msvc()
-        && build.is_flag_supported("-mavx2").unwrap_or(false)
-    {
-        build
-            .clone()
-            .cpp_link_stdlib(None)
-            .define("NOISETRIM_LOCALVQE_AVX2", None)
-            .compile("noisetrim_localvqe_avx2");
-        println!("cargo:rustc-cfg=native_localvqe_avx2");
-    }
-    build.compile("noisetrim_localvqe");
-    if windows_gnu {
-        println!("cargo:rustc-link-lib=static=winpthread");
-    }
 }
 
 fn build_native_pipewire() {

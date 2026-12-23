@@ -30,6 +30,7 @@ const WINDOWS_ZIP: &str = "-windows-x64.zip";
 const WINDOWS_PACKAGE_FILES: &[&str] = &[
     "resources/dpdfnet.onnx",
     "resources/dpdfnet-weights.f32.gz",
+    // Retain the archive member expected by 1.3.x when installing the new AEC.
     "resources/localvqe-weights.f32",
     "LICENSES.txt",
 ];

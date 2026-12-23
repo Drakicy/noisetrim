@@ -1,6 +1,6 @@
 # <img src="assets/noisetrim.png" width="40" height="40" align="absmiddle" alt=""> NoiseTrim
 
-NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and adjustable output gain. All audio processing runs locally.
+NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and adjustable output level. All audio processing runs locally.
 
 ![NoiseTrim on Linux showing live audio and the processing controls](docs/images/noisetrim.png)
 
@@ -62,9 +62,9 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | **Rumble filter** | Reduces low-frequency rumble with an adjustable cutoff. |
 | **Echo cancellation** | Reduces speaker audio that leaks into your mic. **Speaker device** defaults to the system playback device. |
 | **Noise reduction** | Reduces background noise at the selected strength. |
-| **Output gain** | Applies a fixed adjustment to the cleaned microphone signal. Use **−** and **+** for 1 dB steps or click the value to type it. |
+| **Output level** | Applies a fixed adjustment to the cleaned microphone signal. Use **−** and **+** for 1 dB steps or click the value to type it. |
 
-Switch each cleanup stage on or off independently. Echo cancellation starts **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. In **On** or **Test**, the output meter fills with the live level. The white line shows the average output level over the last 400 ms. Speak normally and adjust **Output gain** while watching the line. The output meter and processing graphs show levels from −60 to 0 dBFS. The white line stays at the left edge at −60 dBFS and below.
+Switch each cleanup stage on or off independently. Echo cancellation starts **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. In **On** or **Test**, speak normally and adjust **Output level** while watching the segmented meter. It shows the live output after processing. The meter and processing graphs cover −60 to 0 dBFS.
 
 ## Signal processing
 
@@ -77,19 +77,19 @@ config:
 ---
 flowchart TD
     Mic(["Microphone input<br/>48 kHz mono · 10 ms blocks"]) --> Low["Rumble filter<br/>Butterworth"]
-    Low --> AEC["Echo cancellation<br/>LocalVQE 2.7K"]
+    Low --> AEC["Echo cancellation<br/>Adaptive filter + dual-head GRU"]
     Speakers(["Selected speaker playback"]) -. reference .-> AEC
     AEC --> Denoise["Noise reduction<br/>DPDFNet-2 · 50 ms path"]
-    Denoise --> Gain["Output gain<br/>Fixed gain and peak protection"]
+    Denoise --> Gain["Output level<br/>Fixed gain and peak protection"]
     Gain --> Device(["Selected output device"])
 ```
 
 1. **Rumble filter** applies a second-order Butterworth high-pass filter to the microphone signal with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
-2. **Echo cancellation** runs LocalVQE v1.4-AEC 2.7K directly on the 48 kHz microphone and speaker-reference streams. It subtracts estimated speaker echo across the microphone bandwidth before noise reduction and adds 2 ms of filter buffering. NoiseTrim resamples the speaker reference to track the microphone clock and holds the microphone by 25 ms to keep short echoes causal through callback jitter. This delay stays fixed whenever echo cancellation is on, including before the reference connects and while it is missing. During a callback gap it retains the estimated echo tail. If the device disconnects, it fades to the delay-matched microphone signal before noise reduction. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. **Test** mode bypasses echo cancellation and its delay. In **On** mode, an unavailable reference or a reference pointing to NoiseTrim's own output leaves the microphone on the delay-matched path. The reference stream follows capture and closes when the last listener stops. [LocalVQE](https://github.com/localai-org/LocalVQE)
+2. **Echo cancellation** aligns the selected playback mix to the microphone at 48 kHz. A linear adaptive filter removes the predictable echo. A causal recurrent network estimates residual echo suppression in 48 frequency bands and the likelihood of local speech. This stage runs before DPDFNet. NoiseTrim captures WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It tracks the two clocks independently and holds the microphone by 25 ms to accommodate playback jitter. The final overlap adds 2 ms. During a short gap NoiseTrim retains the echo tail. If the device goes away, the aligned microphone continues through noise reduction. **Waiting for playback** means the device is open but a reference block is not yet available. **Test** bypasses echo cancellation. [Timing, tests and limitations](docs/echo-cancellation.md)
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. Turning noise reduction off or setting Strength to 0 dB bypasses the model and its delay. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
-4. **Output gain** ranges from **−24 to +24 dB**, defaults to **0 dB**, and is saved between launches. The white marker shows rolling RMS after gain and peak protection. The output stage protects against peaks above **−1 dBFS**.
+4. **Output level** ranges from **−24 to +24 dB**, defaults to **0 dB**, and is saved between launches. The output stage protects against peaks above **−1 dBFS**.
 
-Noise reduction adds 50 ms of processing delay while active. Echo cancellation adds 25 ms of alignment and 2 ms of echo-filter buffering. The total processing delay is 77 ms with both active, 50 ms with noise reduction alone, 27 ms with echo cancellation alone, and 0 ms with both off. When you toggle either effect during capture, NoiseTrim crossfades between the two microphone timings over one 10 ms block. Output gain and peak protection run on the existing block and add no lookahead. Audio devices and playback buffering can add latency.
+Noise reduction adds 50 ms of processing delay while active. Echo cancellation adds 25 ms of alignment and 2 ms of echo-filter buffering. The total processing delay is 77 ms with both active, 50 ms with noise reduction alone, 27 ms with echo cancellation alone, and 0 ms with both off. When you toggle either effect during capture, NoiseTrim crossfades between the two microphone timings over one 10 ms block. Output level and peak protection run on the existing block and add no lookahead. Audio devices and playback buffering can add latency.
 
 On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. When supported by the CPU, operating system, and build toolchain, the kernels use 256-bit AVX-VNNI or AVX512-VNNI dot products. The native AVX2 kernels handle other AVX2/FMA CPUs. Machines missing either AVX2 or FMA use the built-in Tract implementation.
 

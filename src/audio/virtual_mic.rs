@@ -739,16 +739,16 @@ mod tests {
                 && playback_count()? == 1
                 && session.levels.pop().is_ok())
         })
-        .context("Change output gain while local playback is running")?;
+        .context("Change output level while local playback is running")?;
         wait_for(|| {
             session.update(with_gain);
             ensure!(
                 session.state == State::Running,
                 "Test playback stopped during metering"
             );
-            Ok(session.average_output_db() > -60.0)
+            Ok(session.output_db() > -60.0)
         })
-        .context("Display the average output level through local playback")?;
+        .context("Display the live output level through local playback")?;
         let sources: Vec<SourceInfo> = server.list(Command::GetSourceInfoList)?;
         ensure!(
             sources
@@ -761,7 +761,7 @@ mod tests {
         while session.levels.pop().is_ok() {}
         thread::sleep(POLL_INTERVAL);
         ensure!(
-            session.levels.pop().is_err() && session.average_output_db() == FLOOR_DB,
+            session.levels.pop().is_err() && session.output_db() == FLOOR_DB,
             "Metering continued while hidden"
         );
         ensure!(capture_count()? == 1 && playback_count()? == 1);

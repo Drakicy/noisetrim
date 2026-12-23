@@ -40,8 +40,7 @@ try {
         'NoiseTrim license' = 'LICENSE'
         'DPDFNet license' = 'src/dsp/dpdfnet/LICENSE-Apache'
         'DPDFNet source' = 'src/dsp/dpdfnet/SOURCE.md'
-        'LocalVQE license' = 'src/dsp/localvqe/LICENSE-Apache'
-        'LocalVQE source' = 'src/dsp/localvqe/SOURCE.md'
+        'Echo cancellation model' = 'src/dsp/echo/SOURCE.md'
         'Dependency licenses' = $dependencyNotices
     }
     $sections = foreach ($notice in $notices.GetEnumerator()) {
@@ -62,7 +61,8 @@ try {
         'noisetrim.exe' = $Binary
         'resources/dpdfnet.onnx' = 'src/dsp/dpdfnet/dpdfnet2_48khz_hr.onnx'
         'resources/dpdfnet-weights.f32.gz' = 'src/dsp/dpdfnet/native/weights.f32.gz'
-        'resources/localvqe-weights.f32' = 'src/dsp/localvqe/weights.f32'
+        # Older updaters require this exact archive path. Store the new model here.
+        'resources/localvqe-weights.f32' = 'src/dsp/echo/weights.f32'
         'LICENSES.txt' = $licenseBundle
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem

@@ -11,7 +11,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use noisetrim::{
-    audio::{Devices, Dropouts, Listener, Route, Session, State},
+    audio::{Devices, Dropouts, EchoStatus, Listener, Route, Session, State},
     dsp::{FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_OUTPUT_GAIN_DB, MIN_OUTPUT_GAIN_DB, Params},
 };
 
@@ -526,17 +526,18 @@ impl NoiseTrim {
         ui.add_enabled_ui(self.session.is_none(), |ui| self.routing(ui));
         ui.add_space(section_gap);
         card().show(ui, |ui| {
-            let (live, average) = self
+            let live = if self
                 .session
                 .as_ref()
-                .filter(|session| session.state == State::Running)
-                .map_or((FLOOR_DB, FLOOR_DB), |session| {
-                    (self.meter, session.average_output_db())
-                });
+                .is_some_and(|s| s.state == State::Running)
+            {
+                self.meter
+            } else {
+                FLOOR_DB
+            };
             level_meter(
                 ui,
                 live,
-                average,
                 self.session.as_ref().map(Session::dropouts),
                 &mut self.preferences.params.output_gain_db,
             );
@@ -759,13 +760,21 @@ impl NoiseTrim {
             None => "System default",
         };
         let testing = self.mode == Mode::Test;
-        let unavailable = self.mode == Mode::On
-            && self.preferences.params.echo_cancel
-            && self.session.as_ref().is_some_and(|session| {
-                session.state == State::Running && !session.echo_reference_ready()
-            });
+        let status = self
+            .session
+            .as_ref()
+            .filter(|s| {
+                self.mode == Mode::On
+                    && self.preferences.params.echo_cancel
+                    && s.state == State::Running
+            })
+            .map(Session::echo_status);
+        let unavailable = status == Some(EchoStatus::Unavailable);
+        let waiting = status == Some(EchoStatus::Waiting);
         let help = if testing {
             TEST_ECHO_HELP
+        } else if waiting {
+            "The speaker device is open. Echo cancellation will resume when playback reaches NoiseTrim."
         } else if unavailable {
             "The playback reference is unavailable. Switch the microphone off to change the speaker device."
         } else if self.session.is_some() {
@@ -781,6 +790,8 @@ impl NoiseTrim {
                     egui::ComboBox::from_id_salt("echo-speaker")
                         .selected_text(if testing {
                             "Inactive in Test"
+                        } else if waiting {
+                            "Waiting for playback"
                         } else if unavailable {
                             "Speaker unavailable"
                         } else {
@@ -1166,15 +1177,13 @@ fn level_fraction(db: f32) -> f32 {
     ((db - DISPLAY_FLOOR_DB) / -DISPLAY_FLOOR_DB).clamp(0.0, 1.0)
 }
 
-fn level_meter(
-    ui: &mut Ui,
-    live: f32,
-    average: f32,
-    dropouts: Option<Dropouts>,
-    gain_db: &mut i32,
-) {
+fn level_meter(ui: &mut Ui, live: f32, dropouts: Option<Dropouts>, gain_db: &mut i32) {
     control_row(ui, |ui| {
-        let label = ui.label(RichText::new("Output gain").size(STAGE_TITLE_SIZE).strong());
+        let label = ui.label(
+            RichText::new("Output level")
+                .size(STAGE_TITLE_SIZE)
+                .strong(),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let button_size = vec2(30.0, CONTROL_ROW_HEIGHT);
@@ -1183,7 +1192,7 @@ fn level_meter(
                     *gain_db < MAX_OUTPUT_GAIN_DB,
                     Button::new("+").min_size(button_size),
                 )
-                .on_hover_text("Increase output gain by 1 dB")
+                .on_hover_text("Increase output level by 1 dB")
                 .clicked();
             editable(ui, |ui| {
                 ui.add_sized(
@@ -1194,14 +1203,14 @@ fn level_meter(
                         .update_while_editing(false),
                 )
                 .labelled_by(label.id)
-                .on_hover_text("Fixed gain after noise reduction. Click to type a value.");
+                .on_hover_text("Adjust the level after noise reduction. Click to type a value.");
             });
             let decrease = ui
                 .add_enabled(
                     *gain_db > MIN_OUTPUT_GAIN_DB,
                     Button::new("−").min_size(button_size),
                 )
-                .on_hover_text("Decrease output gain by 1 dB")
+                .on_hover_text("Decrease output level by 1 dB")
                 .clicked();
             let step = i32::from(increase) - i32::from(decrease);
             *gain_db = (*gain_db + step).clamp(MIN_OUTPUT_GAIN_DB, MAX_OUTPUT_GAIN_DB);
@@ -1211,10 +1220,10 @@ fn level_meter(
         vec2(ui.available_width(), CONTROL_ROW_HEIGHT),
         Sense::hover(),
     );
-    let bar = Rect::from_min_size(row.min + vec2(0.0, 4.0), vec2(row.width(), 10.0));
-    paint_level_meter(ui, bar, level_fraction(live), level_fraction(average));
+    let bar = Rect::from_min_size(row.min + vec2(0.0, 4.0), vec2(row.width(), 11.0));
+    paint_level_meter(ui, bar, level_fraction(live));
     response.on_hover_ui(|ui| {
-        ui.label("The bar shows live output level. The line averages the last 400 ms.");
+        ui.label("Live output level after processing, from −60 to 0 dBFS.");
         if let Some(stats) = dropouts
             && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
         {
@@ -1227,32 +1236,23 @@ fn level_meter(
     });
 }
 
-fn paint_level_meter(ui: &Ui, bar: Rect, level: f32, average: f32) {
+fn paint_level_meter(ui: &Ui, bar: Rect, level: f32) {
     let painter = ui.painter();
-    painter.rect_filled(bar, 3, GRID);
-    if level > 0.0 {
-        let fill = Rect::from_min_max(
-            bar.min,
-            pos2(bar.left() + level * bar.width(), bar.bottom()),
-        );
-        painter.with_clip_rect(fill).rect_filled(bar, 3, OUT);
-        let warning_start = level_fraction(-10.0);
-        if level > warning_start {
-            let warning = Rect::from_min_max(
-                pos2(bar.left() + warning_start * bar.width(), bar.top()),
-                fill.max,
-            );
-            painter.with_clip_rect(warning).rect_filled(bar, 3, WARNING);
-        }
+    let segments = 40;
+    let width = bar.width() / segments as f32;
+    for i in 0..segments {
+        let x = bar.left() + width * i as f32;
+        let segment = Rect::from_min_size(pos2(x, bar.top()), vec2(width - 2.0, bar.height()));
+        let frac = (i + 1) as f32 / segments as f32;
+        let color = if level < frac {
+            GRID
+        } else if frac >= 0.9 {
+            WARNING
+        } else {
+            OUT
+        };
+        painter.rect_filled(segment, 2, color);
     }
-    let marker = bar.left() + average * bar.width();
-    painter.line_segment(
-        [
-            pos2(marker, bar.top() - 2.0),
-            pos2(marker, bar.bottom() + 2.0),
-        ],
-        Stroke::new(2.0, TEXT),
-    );
     for (db, label) in DBFS_TICKS {
         let fraction = level_fraction(db);
         let x = bar.left() + fraction * bar.width();
