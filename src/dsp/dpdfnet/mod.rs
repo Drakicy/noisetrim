@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use tract_onnx::prelude::*;
 
-use super::{Frame, HOP, RATE, tracked_input_gain};
+use super::{Frame, HOP, RATE, mean_power};
 
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
@@ -21,6 +21,44 @@ const BINS: usize = HOP + 1;
 const SPECTRUM_SIZE: usize = BINS * 2;
 const TARGET_RMS: f32 = 0.031_622_775; // −30 dBFS
 const POWER_DECAY_PER_HOP: f32 = 0.986_28; // 6 dB/s at 100 hops/s
+
+#[derive(Clone, Default)]
+struct InputLevel {
+    power: f32,
+    quiet_hops: u8,
+}
+
+impl InputLevel {
+    fn gain(&mut self, input: &Frame, before_echo: Option<&Frame>) -> f32 {
+        const MAX_GAIN: f32 = 31.622_776; // +30 dB
+        let (energy, peak) = input
+            .iter()
+            .fold((0.0_f32, 0.0_f32), |(energy, peak), &sample| {
+                (energy + sample * sample, peak.max(sample.abs()))
+            });
+        let current = energy / HOP as f32;
+        // A loud transient can otherwise hide a soft voice for seconds.
+        // Require a sustained 25 dB drop at the microphone itself, so
+        // successful echo cancellation cannot trigger a rapid boost.
+        let quiet = self.power * 0.003_162_278;
+        self.quiet_hops =
+            if current < quiet && before_echo.is_none_or(|mic| mean_power(mic) < quiet) {
+                self.quiet_hops.saturating_add(1)
+            } else {
+                0
+            };
+        let held = if self.quiet_hops > 5 {
+            // After 50 ms, recover up to 2 dB per hop from unity gain.
+            self.power.min(TARGET_RMS * TARGET_RMS) * 0.630_957_37
+        } else {
+            self.power * POWER_DECAY_PER_HOP
+        };
+        self.power = current.max(held);
+        (TARGET_RMS / self.power.sqrt().max(TARGET_RMS / MAX_GAIN))
+            .max(1.0)
+            .min((0.98 / peak).max(1.0))
+    }
+}
 
 fn onnx_model() -> Result<impl Read> {
     #[cfg(noisetrim_external_models)]
@@ -79,7 +117,7 @@ pub(crate) struct Denoiser {
     window: [f32; WINDOW],
     input_history: Frame,
     overlap: Frame,
-    input_power: f32,
+    input_level: InputLevel,
     inverse_gain: [f32; DELAY_HOPS],
 }
 
@@ -107,7 +145,7 @@ impl Denoiser {
             window,
             input_history: [0.0; HOP],
             overlap: [0.0; HOP],
-            input_power: 0.0,
+            input_level: InputLevel::default(),
             inverse_gain: [1.0; DELAY_HOPS],
         })
     }
@@ -175,17 +213,17 @@ impl Denoiser {
         self.state.copy_from_slice(&self.initial_state);
         self.input_history.fill(0.0);
         self.overlap.fill(0.0);
-        self.input_power = 0.0;
+        self.input_level = InputLevel::default();
         self.inverse_gain.fill(1.0);
     }
 
-    pub(super) fn process(&mut self, input: &Frame, output: &mut Frame) -> Result<()> {
-        let gain = tracked_input_gain(
-            input,
-            &mut self.input_power,
-            TARGET_RMS,
-            POWER_DECAY_PER_HOP,
-        );
+    pub(super) fn process(
+        &mut self,
+        input: &Frame,
+        before_echo: Option<&Frame>,
+        output: &mut Frame,
+    ) -> Result<()> {
+        let gain = self.input_level.gain(input, before_echo);
         let mut samples = [0.0; WINDOW];
         let (previous, current) = samples.split_at_mut(HOP);
         for i in 0..HOP {
@@ -230,6 +268,27 @@ impl Denoiser {
     }
 }
 
+#[test]
+fn level_recovery_requires_a_sustained_drop_before_echo_cancellation() {
+    let loud = [0.2; HOP];
+    let silence = [0.; HOP];
+    let mut level = InputLevel::default();
+    assert_eq!(level.gain(&loud, None), 1.);
+    for _ in 0..50 {
+        assert_eq!(level.gain(&silence, Some(&loud)), 1.);
+    }
+    for _ in 0..5 {
+        assert_eq!(level.gain(&silence, Some(&silence)), 1.);
+    }
+    assert!((level.gain(&silence, Some(&silence)) - 1.259).abs() < 0.001);
+    for _ in 0..15 {
+        level.gain(&silence, None);
+    }
+    assert!((level.gain(&silence, None) - 31.623).abs() < 0.001);
+    assert_eq!(level.gain(&loud, None), 1.);
+    assert_eq!(level.gain(&silence, None), 1.);
+}
+
 #[cfg(all(
     test,
     any(target_os = "linux", target_os = "windows"),
@@ -252,7 +311,7 @@ fn selects_native_dpdfnet_on_compatible_cpus() -> Result<()> {
     } else {
         let mut output = [0.0; HOP];
         for _ in 0..=DELAY_HOPS {
-            model.process(&[0.01; HOP], &mut output)?;
+            model.process(&[0.01; HOP], None, &mut output)?;
         }
         assert!(output.iter().all(|sample| sample.is_finite()));
         assert!(output.iter().any(|sample| *sample != 0.0));

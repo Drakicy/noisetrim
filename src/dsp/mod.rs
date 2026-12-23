@@ -284,7 +284,8 @@ impl Pipeline {
             if self.denoiser_warmup == DENOISER_RESTART_HOPS {
                 denoiser.reset();
             }
-            denoiser.process(cleaned, &mut denoised)?;
+            let before_echo = canceled.as_ref().map(|frame| &frame.input);
+            denoiser.process(cleaned, before_echo, &mut denoised)?;
             let target = if !denoise || self.denoiser_warmup != 0 {
                 0.0
             } else if params.attenuation == FULL_ATTENUATION_DB {
@@ -324,20 +325,6 @@ impl Pipeline {
         };
         Ok((output, levels))
     }
-}
-
-fn tracked_input_gain(samples: &[f32], power: &mut f32, target_rms: f32, decay: f32) -> f32 {
-    const MAX_GAIN: f32 = 31.622_776; // +30 dB
-
-    let (energy, peak) = samples
-        .iter()
-        .fold((0.0_f32, 0.0_f32), |(energy, peak), &sample| {
-            (energy + sample * sample, peak.max(sample.abs()))
-        });
-    *power = (energy / samples.len() as f32).max(*power * decay);
-    (target_rms / power.sqrt().max(target_rms / MAX_GAIN))
-        .max(1.0)
-        .min((0.98 / peak).max(1.0))
 }
 
 /// Fade over one hop, or take the settled path without per-sample gain math.

@@ -247,6 +247,40 @@ fn noise_reduction_improves_the_paired_recordings() {
 }
 
 #[test]
+fn quiet_speech_recovers_after_a_loud_syllable() {
+    let params = Params {
+        denoise: true,
+        ..bypass()
+    };
+    let loud = wav("clean", "p226_042");
+    let peak = loud
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .unwrap()
+        .0;
+    let mut input: Vec<_> = loud[peak.saturating_sub(RATE / 3)..=peak]
+        .iter()
+        .map(|x| x * 0.91 / loud[peak].abs())
+        .collect();
+    input.resize(input.len() + RATE / 6, 0.);
+    let start = input.len();
+    for name in ["p226_004", "p257_017"] {
+        let mut voice = wav("clean", name);
+        let scale = 0.001 / (energy(&voice) / voice.len() as f64).sqrt() as f32;
+        voice.iter_mut().for_each(|sample| *sample *= scale);
+        input.truncate(start);
+        input.extend_from_slice(&voice);
+        let output = run(&input, params);
+        let (sdr, gain) = speech_scores(&output[start..], &voice);
+        assert!(
+            gain.abs() < 3. && sdr > 8.,
+            "{name} gain {gain} dB, SI-SDR {sdr} dB"
+        );
+    }
+}
+
+#[test]
 fn fixed_output_gain_boosts_quiet_speech() {
     let dry = bypass();
     let leveled = Params {
