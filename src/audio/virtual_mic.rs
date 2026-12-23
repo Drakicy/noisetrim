@@ -648,11 +648,20 @@ mod tests {
                 && playback_count()? == 0,
             "A corked listener opened audio streams"
         );
+        // A restart needs a fresh check, even when the last UI state was idle.
+        assert!(!session.hold_if_idle());
+        wait_for(|| Ok(session.hold_if_idle())).context("Confirm an idle virtual microphone")?;
+        session.release_idle();
         notifications.take();
         let started_at = Instant::now();
         client.play()?;
         wait_for(|| Ok(notifications.take())).context("Receive the listener start notification")?;
+        // Leave the UI's waiting state stale while the worker starts recording.
+        wait_for(|| Ok(capture_count()? == 1))?;
+        assert!(session.state == State::WaitingForListener);
+        assert!(!session.hold_if_idle());
         wait_state(&mut session, State::Running).context("Wait for active listener")?;
+        assert!(!session.hold_if_idle());
         eprintln!("Virtual microphone started in {:?}", started_at.elapsed());
         ensure!(
             started_at.elapsed() < Duration::from_millis(500),
@@ -692,6 +701,8 @@ mod tests {
         );
         wait_for(|| Ok(capture_count()? == 0 && playback_count()? == 0))?;
 
+        wait_for(|| Ok(session.hold_if_idle())).context("Recheck after the listener pauses")?;
+        session.release_idle();
         client.play()?;
         wait_state(&mut session, State::Running).context("Wait for active listener")?;
         drop(client);

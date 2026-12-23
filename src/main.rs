@@ -38,9 +38,7 @@ fn main() -> eframe::Result<()> {
     let lock = claim_instance(&data_dir)
         .context("Claim the NoiseTrim instance lock")
         .map_err(|error| eframe::Error::AppCreation(error.into()))?;
-    let start_in_tray = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == startup::TRAY_ARG);
+    let start_in_tray = startup::tray_requested();
     let Some(_instance) = lock else {
         if !start_in_tray {
             let _ = reopen::show_existing(&data_dir);

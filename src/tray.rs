@@ -66,6 +66,10 @@ impl Tray {
         self.hidden
     }
 
+    pub fn quitting(&self) -> bool {
+        self.quitting
+    }
+
     pub fn quit(&mut self, ctx: &egui::Context) {
         if !self.quitting {
             self.quitting = true;

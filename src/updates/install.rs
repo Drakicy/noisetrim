@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use tempfile::TempDir;
 
 use super::file_digest;
+use crate::startup;
 
 const STAGING_PREFIX: &str = ".noisetrim-update-";
 const HELPER: &str = if cfg!(windows) {
@@ -32,7 +33,8 @@ pub(super) const ERROR_ENV: &str = "NOISETRIM_UPDATE_ERROR";
 // Keep the helper's pipe open until the OS tears down this process.
 static HANDOFF: OnceLock<ChildStdin> = OnceLock::new();
 
-pub(super) struct Prepared {
+#[derive(Debug)]
+pub(crate) struct Prepared {
     directory: TempDir,
     target: PathBuf,
 }
@@ -91,7 +93,7 @@ impl Prepared {
         Ok(directory)
     }
 
-    pub(super) fn start(self) -> Result<()> {
+    pub(super) fn start(self, in_tray: bool) -> Result<()> {
         ensure!(
             HANDOFF.get().is_none(),
             "An update is already restarting NoiseTrim"
@@ -100,6 +102,7 @@ impl Prepared {
         let mut child = Command::new(helper)
             .arg(APPLY)
             .arg(&self.target)
+            .args(in_tray.then_some(startup::TRAY_ARG))
             .stdin(Stdio::piped())
             .spawn()
             .context("Start the update helper")?;
@@ -319,7 +322,11 @@ fn replace(source: &Path, target: &Path) -> io::Result<()> {
 
 fn launch(target: &Path, directory: &Path, error: Option<&str>) -> io::Result<()> {
     let mut command = Command::new(target);
-    command.arg(CLEANUP).arg(directory).env_remove(ERROR_ENV);
+    command
+        .arg(CLEANUP)
+        .arg(directory)
+        .args(startup::tray_requested().then_some(startup::TRAY_ARG))
+        .env_remove(ERROR_ENV);
     if let Some(error) = error {
         command.env(ERROR_ENV, error);
     }

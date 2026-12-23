@@ -125,6 +125,14 @@ enum Mode {
     Test,
 }
 
+fn can_install(mode: Mode, pending_start: bool, session: Option<State>) -> bool {
+    !pending_start
+        && matches!(
+            (mode, session),
+            (Mode::Off, None) | (Mode::On, Some(State::WaitingForListener))
+        )
+}
+
 pub struct NoiseTrim {
     icon: egui::TextureHandle,
     tray: Tray,
@@ -871,6 +879,42 @@ impl NoiseTrim {
         self.updates.check(move || ctx.request_repaint());
     }
 
+    fn cancel_update(&mut self) {
+        self.updates.cancel_download();
+        if let Some(session) = &self.session {
+            session.release_idle();
+        }
+    }
+
+    fn update_app(&mut self, ctx: &egui::Context) {
+        let automatic = self.preferences.automatic_update_checks;
+        let wake = ctx.clone();
+        self.updates.poll(automatic, move || wake.request_repaint());
+        if matches!(self.updates.status, Status::Ready { .. })
+            && can_install(
+                self.mode,
+                self.pending_start,
+                self.session.as_ref().map(|s| s.state),
+            )
+            && self.session.as_ref().is_none_or(Session::hold_if_idle)
+        {
+            if self.updates.install(self.tray.hidden()) {
+                self.tray.quit(ctx);
+                return;
+            }
+            if let Some(session) = &self.session {
+                session.release_idle();
+            }
+        }
+        if automatic && let Some(delay) = self.updates.time_until_check() {
+            if delay.is_zero() {
+                self.check_updates(ctx);
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
+    }
+
     fn refresh_startup_setting(&mut self) {
         match startup::enabled() {
             Ok(enabled) => {
@@ -915,18 +959,21 @@ impl NoiseTrim {
                 });
             });
 
-            let updates_supported = self.updates.status != Status::Unsupported;
+            let updates_supported = !matches!(self.updates.status, Status::Unsupported);
             ui.add_space(row_gap);
             control_row(ui, |ui| {
-                ui.label("Check for updates automatically");
+                let label = "Update automatically";
+                ui.label(label);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let enabled = self.preferences.automatic_update_checks;
                     if let Some(next) = ui.add_enabled_ui(updates_supported, |ui| {
-                        on_off(ui, "Check for updates automatically", enabled, "Check for a new NoiseTrim release.")
+                        on_off(ui, label, enabled, "Download and verify new releases in the background. Restart only when Off or waiting for a listener.")
                     }).inner {
                         self.preferences.automatic_update_checks = next;
                         if next {
                             self.check_updates(ui.ctx());
+                        } else {
+                            self.cancel_update();
                         }
                     }
                 });
@@ -935,15 +982,22 @@ impl NoiseTrim {
             let update_button = control_row(ui, |ui| {
                 let button = if matches!(self.updates.status, Status::Available(_)) {
                     let button = ui.add(Button::new(RichText::new("Update now").color(BG).strong()).fill(OUT).min_size(update_size))
-                        .on_hover_text("Download, install, and restart NoiseTrim.");
+                        .on_hover_text("Download and verify the update. Restart when Off or waiting for a listener.");
                     if button.clicked() {
                         let ctx = ui.ctx().clone();
                         self.updates.download(move || ctx.request_repaint());
                     }
                     button
+                } else if matches!(self.updates.status, Status::Ready { .. }) {
+                    let button = ui.add(Button::new("Cancel").min_size(update_size))
+                        .on_hover_text("Discard this download and keep running the current version.");
+                    if button.clicked() {
+                        self.cancel_update();
+                    }
+                    button
                 } else {
                     let (label, enabled) = match self.updates.status {
-                        Status::Downloading => ("Updating…", false),
+                        Status::Downloading(_) => ("Updating…", false),
                         Status::Restarting => ("Restarting…", false),
                         Status::Checking | Status::Unsupported => ("Check now", false),
                         _ => ("Check now", true),
@@ -959,7 +1013,8 @@ impl NoiseTrim {
                     Status::Checking => "Checking GitHub…".into(),
                     Status::Current => "No newer release found".into(),
                     Status::Available(update) => format!("Version {} is available", update.version),
-                    Status::Downloading => "Downloading and verifying…".into(),
+                    Status::Downloading(_) => "Downloading and verifying…".into(),
+                    Status::Ready { update, .. } => format!("{} will install when idle", update.version),
                     Status::Restarting => "Installing update…".into(),
                     Status::AccessRequired => "GitHub access required".into(),
                     Status::TryLater => "GitHub is busy. Try again later.".into(),
@@ -969,7 +1024,7 @@ impl NoiseTrim {
                 if let Some(error) = &self.updates.error {
                     ui.add(egui::Label::new(RichText::new("Update failed.").size(12.0).color(WARNING)).truncate())
                         .on_hover_text(error);
-                } else if self.updates.status == Status::AccessRequired {
+                } else if matches!(self.updates.status, Status::AccessRequired) {
                     ui.hyperlink_to(RichText::new(status).size(12.0), releases_url())
                         .on_hover_text("View releases with your GitHub account. Automatic checks of a private repository use NOISETRIM_GITHUB_TOKEN.");
                 } else {
@@ -999,26 +1054,18 @@ impl NoiseTrim {
 impl eframe::App for NoiseTrim {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tray.update(ctx);
-        self.update_audio(ctx);
-        self.start_pending_session(ctx);
-        self.updates.poll();
-        if self.updates.status == Status::Restarting {
-            self.tray.quit(ctx);
+        if self.tray.quitting()
+            || (!self.tray.hidden() && ctx.input(|i| i.viewport().close_requested()))
+        {
             return;
         }
-        if self.preferences.automatic_update_checks
-            && let Some(delay) = self.updates.time_until_check()
-        {
-            if delay.is_zero() {
-                self.check_updates(ctx);
-            } else {
-                ctx.request_repaint_after(delay);
-            }
-        }
+        self.update_audio(ctx);
+        self.start_pending_session(ctx);
+        self.update_app(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        if self.tray.hidden() {
+        if self.tray.hidden() || self.tray.quitting() {
             return;
         }
         if self.fit_initial_window && ui.input(|input| input.focused) {
@@ -1031,6 +1078,7 @@ impl eframe::App for NoiseTrim {
             }
         }
         let power_on = self.preferences.power_on;
+        let automatic = self.preferences.automatic_update_checks;
         let gain_db = self.preferences.params.output_gain_db;
         Frame::new()
             .fill(BG)
@@ -1040,6 +1088,7 @@ impl eframe::App for NoiseTrim {
                 self.body(ui);
             });
         if (power_on != self.preferences.power_on
+            || automatic != self.preferences.automatic_update_checks
             || gain_db != self.preferences.params.output_gain_db)
             && let Some(storage) = frame.storage_mut()
         {
@@ -1466,6 +1515,40 @@ mod tests {
 
     #[derive(Default)]
     struct TestStorage(Option<String>);
+
+    #[test]
+    fn only_a_stopped_or_listener_idle_app_can_restart() {
+        assert!(can_install(Mode::Off, false, None));
+        assert!(can_install(
+            Mode::On,
+            false,
+            Some(State::WaitingForListener)
+        ));
+        assert!(!can_install(Mode::Off, true, None));
+        assert!(!can_install(
+            Mode::On,
+            true,
+            Some(State::WaitingForListener)
+        ));
+        assert!(!can_install(Mode::On, false, None));
+        assert!(!can_install(Mode::Test, false, None));
+        assert!(!can_install(
+            Mode::Test,
+            false,
+            Some(State::WaitingForListener)
+        ));
+        for state in [
+            State::Starting,
+            State::Running,
+            State::Reconnecting,
+            State::Stopping,
+            State::Failed,
+        ] {
+            for mode in [Mode::Off, Mode::On, Mode::Test] {
+                assert!(!can_install(mode, false, Some(state)));
+            }
+        }
+    }
 
     impl eframe::Storage for TestStorage {
         fn get_string(&self, _: &str) -> Option<String> {

@@ -85,13 +85,17 @@ pub struct Update {
     checksum: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Status {
     Idle,
     Checking,
     Current,
     Available(Update),
-    Downloading,
+    Downloading(Update),
+    Ready {
+        update: Update,
+        package: install::Prepared,
+    },
     Restarting,
     AccessRequired,
     TryLater,
@@ -115,7 +119,7 @@ struct GitHubAsset {
 
 enum Completion {
     Check(Status),
-    Download(Update, Result<install::Prepared>),
+    Download(Result<install::Prepared>),
 }
 
 pub struct Updates {
@@ -127,28 +131,40 @@ pub struct Updates {
 
 impl Default for Updates {
     fn default() -> Self {
+        Self::new(env::var(install::ERROR_ENV).ok())
+    }
+}
+
+impl Updates {
+    fn new(error: Option<String>) -> Self {
+        // A failed replacement relaunches the old version. Don't immediately
+        // download the same build and put it into a restart loop.
+        let next_check = if error.is_some() {
+            Instant::now() + CHECK_INTERVAL
+        } else {
+            Instant::now()
+        };
         Self {
             status: if Platform::current().is_some() {
                 Status::Idle
             } else {
                 Status::Unsupported
             },
-            error: env::var(install::ERROR_ENV).ok(),
+            error,
             result: None,
-            next_check: Instant::now(),
+            next_check,
         }
     }
-}
 
-impl Updates {
     pub fn check(&mut self, wake_ui: impl FnOnce() + Send + 'static) {
         let Some(platform) = Platform::current() else {
             return;
         };
-        if self.result.is_some() || self.status == Status::Restarting {
+        if self.time_until_check().is_none() {
             return;
         }
 
+        self.error = None;
         self.next_check = Instant::now() + CHECK_INTERVAL;
         if self.start(wake_ui, move || Completion::Check(check_github(platform))) {
             self.status = Status::Checking;
@@ -158,16 +174,22 @@ impl Updates {
     }
 
     pub fn download(&mut self, wake_ui: impl FnOnce() + Send + 'static) {
+        self.download_with(wake_ui, download_github);
+    }
+
+    fn download_with(
+        &mut self,
+        wake_ui: impl FnOnce() + Send + 'static,
+        download: impl FnOnce(&Update) -> Result<install::Prepared> + Send + 'static,
+    ) {
         let Status::Available(update) = &self.status else {
             return;
         };
         let update = update.clone();
+        let request = update.clone();
         self.error = None;
-        if self.start(wake_ui, move || {
-            let result = download_github(&update);
-            Completion::Download(update, result)
-        }) {
-            self.status = Status::Downloading;
+        if self.start(wake_ui, move || Completion::Download(download(&request))) {
+            self.status = Status::Downloading(update);
         } else {
             self.error = Some("Could not start the download".into());
         }
@@ -193,28 +215,82 @@ impl Updates {
         }
     }
 
-    pub fn poll(&mut self) {
-        let Some(result) = &self.result else { return };
-        self.status = match result.try_recv() {
-            Ok(Completion::Check(status)) => status,
-            Ok(Completion::Download(update, result)) => {
-                match result.and_then(install::Prepared::start) {
-                    Ok(()) => Status::Restarting,
-                    Err(error) => {
-                        self.error = Some(format!("{error:#}"));
-                        Status::Available(update)
-                    }
+    pub fn poll(&mut self, automatic: bool, wake_ui: impl FnOnce() + Send + 'static) {
+        self.poll_with(automatic, wake_ui, download_github);
+    }
+
+    fn poll_with(
+        &mut self,
+        automatic: bool,
+        wake_ui: impl FnOnce() + Send + 'static,
+        download: impl FnOnce(&Update) -> Result<install::Prepared> + Send + 'static,
+    ) {
+        let Some(result) = self.result.take() else {
+            return;
+        };
+        match result.try_recv() {
+            Ok(Completion::Check(status)) => {
+                self.status = status;
+                // Only a fresh check may start an automatic download. A failed
+                // or cancelled download stays available for a manual retry.
+                if automatic && matches!(self.status, Status::Available(_)) {
+                    self.download_with(wake_ui, download);
                 }
             }
-            Err(TryRecvError::Disconnected) => Status::Unavailable,
-            Err(TryRecvError::Empty) => return,
+            Ok(Completion::Download(result)) => {
+                let Status::Downloading(update) = &self.status else {
+                    return;
+                };
+                let update = update.clone();
+                self.status = match result {
+                    Ok(package) => Status::Ready { update, package },
+                    Err(error) => {
+                        self.error = Some(format!("{error:#}"));
+                        self.next_check = Instant::now() + CHECK_INTERVAL;
+                        Status::Available(update)
+                    }
+                };
+            }
+            Err(TryRecvError::Disconnected) => self.status = Status::Unavailable,
+            Err(TryRecvError::Empty) => self.result = Some(result),
+        }
+    }
+
+    pub fn cancel_download(&mut self) {
+        if let Status::Downloading(update) | Status::Ready { update, .. } = &self.status {
+            // Dropping the receiver also discards a late result. Prepared owns
+            // the temporary directory until the helper actually takes over.
+            self.result = None;
+            self.status = Status::Available(update.clone());
+            // A continuous listener may have kept this queued for days.
+            self.next_check = Instant::now() + CHECK_INTERVAL;
+        }
+    }
+
+    pub fn install(&mut self, in_tray: bool) -> bool {
+        let (update, package) = match std::mem::replace(&mut self.status, Status::Restarting) {
+            Status::Ready { update, package } => (update, package),
+            other => {
+                self.status = other;
+                return false;
+            }
         };
-        self.result = None;
+        if let Err(error) = package.start(in_tray) {
+            self.error = Some(format!("{error:#}"));
+            self.status = Status::Available(update);
+            self.next_check = Instant::now() + CHECK_INTERVAL;
+            return false;
+        }
+        true
     }
 
     pub fn time_until_check(&self) -> Option<Duration> {
-        (self.result.is_none() && !matches!(self.status, Status::Unsupported | Status::Restarting))
-            .then(|| self.next_check.saturating_duration_since(Instant::now()))
+        (self.result.is_none()
+            && !matches!(
+                self.status,
+                Status::Unsupported | Status::Ready { .. } | Status::Restarting
+            ))
+        .then(|| self.next_check.saturating_duration_since(Instant::now()))
     }
 }
 
@@ -586,6 +662,97 @@ mod tests {
                     name: format!("{name}.sha256"),
                 },
             ],
+        }
+    }
+
+    fn completed_check() -> Updates {
+        let update = newest_update(
+            &Version::new(1, 0, 0),
+            Platform::Linux,
+            vec![release("v1.1.0", "noisetrim-1.1.0-linux-x86_64.tar.gz")],
+        )
+        .unwrap();
+        let mut updates = Updates::new(None);
+        let (sender, receiver) = mpsc::channel();
+        updates.status = Status::Checking;
+        updates.result = Some(receiver);
+        updates.next_check = Instant::now() + CHECK_INTERVAL;
+        sender
+            .send(Completion::Check(Status::Available(update)))
+            .unwrap();
+        updates
+    }
+
+    #[test]
+    fn a_verified_download_waits_for_install_or_cancellation() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        for cancel in [true, false] {
+            let mut updates = completed_check();
+            let package = install::Prepared::new(folder.path().join("noisetrim"))?;
+            let directory = package.directory().to_owned();
+            let (wake, ready) = mpsc::channel();
+            updates.poll_with(true, move || wake.send(()).unwrap(), move |_| Ok(package));
+            assert!(matches!(updates.status, Status::Downloading(_)));
+            ready.recv_timeout(Duration::from_secs(5))?;
+            updates.poll(true, || {});
+            assert!(matches!(updates.status, Status::Ready { .. }));
+            assert!(directory.is_dir());
+            updates.next_check = Instant::now();
+            assert!(updates.time_until_check().is_none());
+            updates.check(|| {});
+            assert!(matches!(updates.status, Status::Ready { .. }));
+            if cancel {
+                updates.cancel_download();
+                assert!(updates.error.is_none());
+            } else {
+                // This empty staging folder has no helper. Remain open for retry.
+                assert!(!updates.install(true));
+                assert!(updates.error.is_some());
+            }
+            assert!(!directory.exists());
+            updates.poll(true, || {});
+            assert!(matches!(updates.status, Status::Available(_)));
+            assert!(updates.result.is_none());
+            assert!(updates.time_until_check().unwrap() > CHECK_INTERVAL / 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_updates_discards_a_late_download() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let package = install::Prepared::new(folder.path().join("noisetrim"))?;
+        let directory = package.directory().to_owned();
+        let mut updates = completed_check();
+        updates.poll(false, || {});
+        assert!(matches!(updates.status, Status::Available(_)));
+        assert!(updates.result.is_none());
+        let (resume, paused) = mpsc::channel();
+        let (wake, done) = mpsc::channel();
+        updates.download_with(
+            move || wake.send(()).unwrap(),
+            move |_| {
+                paused.recv_timeout(Duration::from_secs(5))?;
+                Ok(package)
+            },
+        );
+        assert!(matches!(updates.status, Status::Downloading(_)));
+        updates.cancel_download();
+        resume.send(())?;
+        done.recv_timeout(Duration::from_secs(5))?;
+        updates.poll(false, || {});
+        assert!(matches!(updates.status, Status::Available(_)));
+        assert!(!directory.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_replacement_does_not_restart_the_update_loop() {
+        if Platform::current().is_some() {
+            assert_eq!(Updates::new(None).time_until_check(), Some(Duration::ZERO));
+            let failed = Updates::new(Some("Replacement failed".into()));
+            assert!(failed.time_until_check().unwrap() > CHECK_INTERVAL / 2);
+            assert!(failed.error.is_some());
         }
     }
 

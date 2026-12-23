@@ -100,7 +100,9 @@ On Windows, NoiseTrim requests the shortest shared WASAPI period on compatible 4
 ## App settings
 
 - **Start with the system** starts NoiseTrim in the system tray when you sign in. If the tray is unavailable, NoiseTrim opens its window.
-- **Check for updates automatically** checks at launch and once a day while the app runs. **Check now** checks on demand. When an update is available, **Update now** downloads and verifies it, replaces the executable, and reopens NoiseTrim.
+- **Update automatically** is on by default. NoiseTrim checks for stable releases at launch and once a day, then downloads and verifies an available update in the background. Your previous update preference carries over.
+- If NoiseTrim is **Off** or **Waiting for listener**, it installs the verified update immediately and reopens in the same window or tray mode. During a call or **Test**, installation waits. For continuous output, switch to **Off** when you're done.
+- Use **Cancel** to discard a queued update. With automatic updates off, use **Check now** and then **Update now**. The same rules protect active audio.
 - On desktops with a supported system tray, closing the window keeps NoiseTrim running in the tray. Use **Open** to restore the window or **Close** to quit.
 - Starting NoiseTrim from its shortcut brings the existing window forward when it is already running.
 

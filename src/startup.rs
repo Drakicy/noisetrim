@@ -2,6 +2,11 @@ pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "windows")
 pub const TRAY_ARG: &str = "--tray";
 pub use platform::{migrate, set_enabled};
 
+pub fn tray_requested() -> bool {
+    // The update helper and the restarted app put their action and path first.
+    std::env::args_os().skip(1).any(|arg| arg == TRAY_ARG)
+}
+
 pub fn enabled() -> anyhow::Result<bool> {
     Ok(platform::setting()?.unwrap_or(false))
 }

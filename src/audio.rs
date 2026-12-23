@@ -13,7 +13,7 @@ mod wasapi;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -260,7 +260,35 @@ pub enum State {
     Failed,
 }
 
+// A waiting status can be stale by the time the UI sees it. Ask the owner of
+// the route to check again before a restart. No audio callback participates.
+#[derive(Default)]
+struct IdleCheck(AtomicU8);
+
+impl IdleCheck {
+    const CLEAR: u8 = 0;
+    const REQUESTED: u8 = 1;
+    const CONFIRMED: u8 = 2;
+    const HELD: u8 = 3;
+
+    fn change(&self, from: u8, to: u8) -> bool {
+        self.0.compare_exchange(from, to, Relaxed, Relaxed).is_ok()
+    }
+
+    fn requested(&self) -> bool {
+        self.0.load(Relaxed) == Self::REQUESTED
+    }
+
+    // Revoke the last confirmation before querying or opening a device.
+    // If the UI has already claimed it, the route must stay closed.
+    fn begin_poll(&self) -> bool {
+        self.change(Self::CONFIRMED, Self::REQUESTED);
+        self.0.load(Relaxed) != Self::HELD
+    }
+}
+
 struct Controls {
+    idle: IdleCheck,
     flags: AtomicU32,
     cutoff: AtomicU32,
     attenuation: AtomicI32,
@@ -270,6 +298,7 @@ struct Controls {
 impl Controls {
     fn new(params: Params) -> Self {
         let controls = Self {
+            idle: IdleCheck::default(),
             flags: AtomicU32::new(0),
             cutoff: AtomicU32::new(0),
             attenuation: AtomicI32::new(0),
@@ -497,6 +526,32 @@ impl Session {
         self.worker.is_none()
     }
 
+    /// Ask for a fresh listener check without blocking the UI. A successful
+    /// claim lasts until the session stops or the caller releases it.
+    pub fn hold_if_idle(&self) -> bool {
+        if self.state != State::WaitingForListener {
+            return false;
+        }
+        let idle = &self.controls.idle;
+        if idle.change(IdleCheck::CONFIRMED, IdleCheck::HELD) {
+            return true;
+        }
+        if idle.change(IdleCheck::CLEAR, IdleCheck::REQUESTED)
+            && let Some(worker) = &self.worker
+        {
+            worker.thread().unpark();
+        }
+        false
+    }
+
+    pub fn release_idle(&self) {
+        if self.controls.idle.0.swap(IdleCheck::CLEAR, Relaxed) == IdleCheck::HELD
+            && let Some(worker) = &self.worker
+        {
+            worker.thread().unpark();
+        }
+    }
+
     pub fn output_db(&self) -> f32 {
         f32::from_bits(self.meters.output.load(Relaxed))
     }
@@ -668,7 +723,17 @@ impl Worker {
             }
             let params = self.controls.load();
             let now = Instant::now();
-            if listener_signal.take() || now >= check_at {
+            if listener_signal.take()
+                || now >= check_at
+                || (active.is_none() && self.controls.idle.requested())
+            {
+                if active.is_none() && !self.controls.idle.begin_poll() {
+                    check_at = now;
+                    thread::park();
+                    continue;
+                }
+                // A request made during the device query needs a new query.
+                let verify_idle = self.controls.idle.requested();
                 let (demand, interval) = routing.demand()?;
                 let next_state = if demand {
                     if active.is_none() {
@@ -695,6 +760,15 @@ impl Worker {
                     State::WaitingForListener
                 };
                 self.set_state(next_state);
+                if verify_idle
+                    && !demand
+                    && self
+                        .controls
+                        .idle
+                        .change(IdleCheck::REQUESTED, IdleCheck::CONFIRMED)
+                {
+                    (self.wake_ui)();
+                }
                 check_at = now + interval;
             }
 
