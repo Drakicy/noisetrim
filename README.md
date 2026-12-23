@@ -1,12 +1,28 @@
 # <img src="assets/noisetrim.png" width="40" height="40" align="absmiddle" alt=""> NoiseTrim
 
-NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and adjustable output level. All audio processing runs locally.
+NoiseTrim cleans up microphone audio in real time on Windows and Linux. It reduces rumble and background noise, cancels speaker echo and lets you adjust the output level. All audio processing runs locally at 48 kHz.
+
+[**Download for Windows x64**](https://github.com/Drakicy/noisetrim/releases/download/v1.5.0/noisetrim-1.5.0-windows-x64-portable.zip) · [**Download for Linux x86-64**](https://github.com/Drakicy/noisetrim/releases/download/v1.5.0/noisetrim-1.5.0-linux-x86_64.tar.gz) · [Release notes and checksums](https://github.com/Drakicy/noisetrim/releases/tag/v1.5.0)
 
 ![NoiseTrim on Linux showing live audio and the processing controls](docs/images/noisetrim.png)
 
+## What's new in 1.5.0
+
+- **Automatic updates** download and verify in the background. NoiseTrim restarts as soon as it is **Off** or **Waiting for listener**. An active recording or **Test** delays installation. A hidden app returns to the tray.
+- **Echo cancellation** adjusts when the speaker signal arrives late and keeps the learned room response through short gaps. This helps preserve quiet speech when you and the remote speaker talk at the same time.
+- **Noise reduction** recovers quiet speech sooner after a loud sound and clears stale audio after a long capture interruption.
+- **Rumble filter** changes are smoother. **Output level** eases into peaks within the current block without adding latency.
+
+## Install or update
+
+- **Windows x64** · Extract the portable ZIP into a writable folder and run `noisetrim.exe` on Windows 10 build 19041 or newer. Keep the [three model files](docs/releases.md#windows-model-files) in `resources` next to the executable. Settings are saved next to it in `noisetrim.ron`.
+- **Linux x86-64** · Extract the archive and run `bin/noisetrim` from the extracted folder. The package targets glibc 2.39 or newer. See the [installation guide](docs/releases.md#linux-x86-64) for dependencies and checksum verification.
+
+**Upgrading from 1.4.1?** Finish recording, then click **Check now** and **Update now** once. On Windows, the in-app updater in 1.3.1 through 1.4.0 installs 1.4.1 first. In 1.5.0, **Update automatically** follows your previous automatic check setting. With automatic updates enabled, a fully closed app checks the next time it starts.
+
 ## Audio examples
 
-These recordings come from NoiseTrim's paired speech tests. The processed clips shown here were generated with NoiseTrim 1.2.0 using its defaults. The processing delay is trimmed so each pair has the same duration.
+These recordings use NoiseTrim 1.5.0 with the default rumble filter and noise reduction. Echo cancellation is off in these examples. Each comparison plays the original followed by the cleaned signal, with the processing delay trimmed.
 
 | Background | Dataset SNR | Comparison | Original WAV | Processed WAV |
 | --- | ---: | --- | --- | --- |
@@ -16,30 +32,41 @@ These recordings come from NoiseTrim's paired speech tests. The processed clips 
 
 The recordings are from Cassia Valentini-Botinhao's noisy speech database and are licensed under CC BY 4.0. [Recording sources and license](tests/fixtures/SOURCES.md)
 
-The Linux CI job publishes the WAV pairs and MP4 comparisons in the `noisetrim-audio-examples` artifact. Each MP4 plays the original clip followed by the processed clip. To regenerate the examples locally with FFmpeg and the DejaVu Sans fonts installed, run
+The Linux CI job publishes the WAV pairs and MP4 comparisons in the `noisetrim-audio-examples` artifact. To regenerate the examples locally with FFmpeg and the DejaVu Sans fonts installed, run
 
 ```sh
 cargo test --release --locked --test stage_quality export_readme_audio_examples -- --ignored --exact
 bash scripts/export-audio-videos.sh
 ```
 
-## Linux benchmark
+## Performance at 48 kHz
 
-The released NoiseTrim 1.2.0 build ran in the tray on an AMD EPYC 9V74 VM with Debian 13 and PipeWire 1.4.2. The benchmark replayed excerpts from the 10 noisy speech fixtures twice per configuration through a 48 kHz mono capture path with a 10 ms PipeWire quantum. A delayed copy of simulated speaker playback was mixed into the input in both configurations.
+### Linux CPU usage
 
-| Processing | Median latency | Observed latency range | Average CPU usage |
+We tested the packaged Linux releases with rumble filtering, echo cancellation and noise reduction enabled. A client recorded the virtual microphone while local speech and a delayed copy of speaker playback fed the input. The output level was 0 dB.
+
+| NoiseTrim version | Median CPU in the tray | Range across six runs | Median CPU with software-rendered window |
 | --- | ---: | ---: | ---: |
-| Defaults (Rumble filter and Noise reduction) | 68.8 ms | 58.8–68.9 ms | 8.2% |
-| Defaults with Echo cancellation and Auto level | 84.1 ms | 83.8–94.1 ms | 12.5% |
+| 1.3.2 | 16.3% | 14.4–17.9% | 56.0% |
+| 1.4.1 | 9.0% | 8.4–11.3% | 49.2% |
+| 1.5.0 | 9.6% | 9.1–12.9% | 50.4% |
 
-Latency is the measured time from the test input to the NoiseTrim virtual microphone, using 20 matched speech excerpts per configuration. CPU usage is for the NoiseTrim process, where 100% is one logical CPU. Results vary with hardware, audio devices, and buffer settings.
+100% is one logical CPU. Each run measured the whole NoiseTrim process for 30 seconds after warm-up on an AMD EPYC 9V45 VM with PipeWire 1.4.2 and a 10 ms quantum. We rotated the version order across six tray runs and three visible-window runs per release. The visible window used Mesa llvmpipe for software rendering. Hardware acceleration and device settings can change these numbers.
 
-## Install
+### Virtual microphone delay in 1.5.0
 
-Get the Windows portable ZIP or Linux archive from [NoiseTrim Releases](https://github.com/Drakicy/NoiseTrim/releases).
+| Active processing | Median delay | Observed range |
+| --- | ---: | ---: |
+| Rumble filter and noise reduction | 70.0 ms | 59.9–90.0 ms |
+| Rumble filter, echo cancellation and noise reduction | 87.0 ms | 86.8–107.0 ms |
 
-- **Windows x64** · Extract the ZIP ending in `-windows-x64-portable.zip` into a writable folder and run `noisetrim.exe` on Windows 10 build 19041 or newer. Keep the [three model files](docs/releases.md#windows-model-files) in `resources` next to the executable. Settings are saved next to it in `noisetrim.ron`.
-- **Linux x86-64** · Extract the archive and run `bin/noisetrim` from the extracted folder. The package targets glibc 2.39 or newer.
+We recorded the simulated microphone and NoiseTrim output on two channels of the same PipeWire stream. We matched 40 one-second speech windows per configuration by cross-correlation. These delays include PipeWire buffering. Physical devices and calling apps can add more latency.
+
+### Echo cancellation
+
+On 40 speaker-only recordings from the [Microsoft AEC Challenge](https://github.com/microsoft/AEC-Challenge), median echo reduction before DPDFNet rose from **19.7 dB in 1.4.1 to 26.4 dB in 1.5.0**. We measured the second half of each recording. The average AECMOS score for speech and background quality on 40 double-talk recordings stayed about the same after denoising.
+
+Late playback packets had the clearest effect on speech intelligibility. In ten simulated rooms with 50 ms batches, the median intelligibility score (STOI) for quiet speech during double-talk rose from **0.321 to 0.841** after noise reduction. STOI estimates intelligibility on a 0–1 scale. [How echo cancellation works and how to test it](docs/echo-cancellation.md)
 
 ## Set up your microphone
 

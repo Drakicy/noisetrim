@@ -23,6 +23,6 @@ The training recordings come from `clean_trainset_28spk_wav.zip` and `noisy_trai
 
 The low-cut test mixes a 30 Hz tone into clean speech and checks that the filter attenuates the tone more than the speech. The denoiser test checks for an improvement in SI-SDR on at least 5 of the 10 noisy recordings.
 
-The Auto gain test lowers the clean recording to about −34 dBFS RMS and checks for a measurable boost after the gain settles, with peak protection enabled.
+The Output level test lowers clean speech to about −34 dBFS RMS, applies +10 dB and checks the level change and peak ceiling. A separate noise reduction test checks that quiet speech recovers after a loud syllable.
 
 The README examples use the original noisy recordings `p232_005`, `p226_008`, and `p226_042`. NoiseTrim's default processing produces the matching `-after.wav` files. The exported clips have the same duration as the originals, with the processing delay trimmed for comparison.
