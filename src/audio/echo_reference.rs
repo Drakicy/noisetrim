@@ -125,6 +125,7 @@ impl EchoReference {
         let mut frame = processor.process(mic, reference);
         if !self.enabled {
             processor.echo = None;
+            processor.alignment = ALIGNMENT_SAMPLES;
         }
         if processor.echo.is_none() && self.current.is_some() {
             self.current = None;
@@ -218,6 +219,12 @@ struct ReferenceStream {
     primed: bool,
 }
 
+struct Render {
+    samples: Frame,
+    reset: bool,
+    alignment: usize,
+}
+
 impl ReferenceStream {
     fn open(speaker: Device, id: &DeviceId) -> Result<(Stream, Prepared)> {
         let (monitor, supported) = reference_device(speaker, id)?;
@@ -253,23 +260,25 @@ impl ReferenceStream {
         ))
     }
 
-    fn read(&mut self, at: Instant) -> Result<Option<(Frame, bool)>> {
+    fn read(&mut self, at: Instant) -> Result<Option<Render>> {
         let mut render = [0.0; HOP];
-        let reconnected = self.clock.read(&mut self.input, &mut render, at)?;
+        let reset = self.clock.read(&mut self.input, &mut render, at)?;
         // A newly attached stream has no usable reference until its queue
         // is primed. Once primed, gaps still carry the previous echo tail.
         self.primed |= self.clock.running;
-        Ok(self.primed.then_some((render, reconnected)))
+        Ok(self.primed.then(|| self.clock.block(render, reset)))
     }
 }
 
 // Hold the mic behind the reference queue and sinc filter so even a short
 // acoustic echo remains causal across normal callback jitter.
 const ALIGNMENT_SAMPLES: usize = RATE * 25 / 1000;
+const MAX_ALIGNMENT: usize = ALIGNMENT_SAMPLES + 4 * HOP;
 
 struct ReferenceProcessor {
     echo: Option<Box<EchoCancellation>>,
     microphone: Delay,
+    alignment: usize,
     dry: Delay,
     echo_mix: f32,
     disconnected_hops: usize,
@@ -280,7 +289,8 @@ impl ReferenceProcessor {
     fn new() -> Self {
         Self {
             echo: None,
-            microphone: Delay::new(ALIGNMENT_SAMPLES),
+            microphone: Delay::new(MAX_ALIGNMENT),
+            alignment: ALIGNMENT_SAMPLES,
             dry: Delay::new(AEC_DELAY),
             echo_mix: 0.0,
             disconnected_hops: 0,
@@ -302,8 +312,15 @@ impl ReferenceProcessor {
         self.warming_up = true;
     }
 
-    fn process(&mut self, mic: &Frame, reference: Option<(Frame, bool)>) -> EchoFrame {
-        let delayed = self.microphone.push(*mic);
+    fn process(&mut self, mic: &Frame, reference: Option<Render>) -> EchoFrame {
+        let alignment = reference.as_ref().map_or(self.alignment, |r| r.alignment);
+        let mut delayed = self.microphone.tap(alignment);
+        if alignment != self.alignment {
+            let previous = self.microphone.tap(self.alignment);
+            blend(&previous, &mut delayed, &mut 0., 1.);
+            self.alignment = alignment;
+        }
+        self.microphone.push(*mic);
         let dry = self.dry.push(delayed);
         let Some(echo) = &mut self.echo else {
             return EchoFrame {
@@ -315,7 +332,7 @@ impl ReferenceProcessor {
         // Preserve the echo tail during callback gaps. After detach, give
         // earlier playback a short tail before fading to the aligned mic.
         let connected = reference.is_some();
-        let (render, reacquired) = reference.unwrap_or(([0.0; HOP], false));
+        let reset = reference.as_ref().is_some_and(|r| r.reset);
         self.disconnected_hops = if connected {
             0
         } else {
@@ -323,10 +340,11 @@ impl ReferenceProcessor {
         };
         let apply_aec =
             !std::mem::take(&mut self.warming_up) && (connected || self.disconnected_hops <= 3);
-        if reacquired {
+        if reset {
             echo.reset_reference();
         }
-        let processed = echo.process(&render, &delayed);
+        let render = reference.as_ref().map_or(&[0.0; HOP], |r| &r.samples);
+        let processed = echo.process(render, &delayed);
         let output = match processed {
             Ok(mut cleaned) => {
                 blend(&dry, &mut cleaned, &mut self.echo_mix, f32::from(apply_aec));
@@ -348,10 +366,12 @@ struct ReferenceClock {
     scratch: Vec<f32>,
     rate: usize,
     lag: f64,
+    target_lag: f64,
+    last_late: Option<Instant>,
+    last_output: Option<(Instant, f64)>,
     gap: usize,
     next_input: Option<Instant>,
     running: bool,
-    reacquire: bool,
     error: f64,
     integral: f64,
 }
@@ -375,10 +395,12 @@ impl ReferenceClock {
             scratch,
             rate,
             lag: Self::LAG,
+            target_lag: Self::LAG,
+            last_late: None,
+            last_output: None,
             gap: 0,
             next_input: None,
             running: false,
-            reacquire: true,
             error: 0.0,
             integral: 0.0,
         })
@@ -389,13 +411,23 @@ impl ReferenceClock {
         self.running = false;
         self.gap = 0;
         self.next_input = None;
-        self.reacquire = true;
         self.error = 0.0;
         // A missing callback changes alignment, but the reopened stream
         // still reads the same oscillator until the device changes.
         self.converter
             .set_resample_ratio_relative(1.0 - self.integral, false)?;
         Ok(())
+    }
+
+    fn block(&self, samples: Frame, reset: bool) -> Render {
+        // Keep the acoustic path causal on devices whose loopback consistently
+        // arrives later than the normal 25 ms microphone buffer can cover.
+        let extra = ((self.lag - Self::LAG) * RATE as f64).round() as usize;
+        Render {
+            samples,
+            reset,
+            alignment: (ALIGNMENT_SAMPLES + extra).min(MAX_ALIGNMENT),
+        }
     }
 
     // Read the packet for this microphone sample, independent of how many
@@ -416,7 +448,18 @@ impl ReferenceClock {
             let late =
                 (stamp::seconds(next, first.time(self.rate)) * self.rate as f64).round() as usize;
             let discard = late.min(self.gap).min(input.slots());
-            if discard > 0 {
+            // Only a packet that actually arrived late can justify more
+            // buffering. A lost packet, or a single hiccup, cannot.
+            let overlap = late.min(self.gap) as f64 / self.rate as f64;
+            if overlap > 0.001
+                && self.last_late.replace(mic).is_some_and(|previous| {
+                    mic.saturating_duration_since(previous) < Duration::from_millis(200)
+                })
+                && self.lag + overlap + 0.001 <= Self::MAX_LAG
+            {
+                self.target_lag = self.lag + overlap + 0.001;
+                self.pause()?;
+            } else if discard > 0 {
                 input.read_chunk(discard)?.commit_all();
             }
         }
@@ -432,7 +475,7 @@ impl ReferenceClock {
         let missing = count.saturating_sub(available);
         // Bridge a short underrun with silence only in the missing portion.
         // Leave the device rate, filter and speech state intact.
-        if self.running && missing > 0 && self.gap + missing > self.rate * 15 / 1000 {
+        if self.running && missing > 0 && self.gap + missing > self.rate * 45 / 1000 {
             self.pause()?;
             count = self.converter.input_frames_next();
         }
@@ -442,23 +485,23 @@ impl ReferenceClock {
         let mut offset = age - self.lag;
         if !self.running {
             let history = count as f64 / self.rate as f64 - HOP as f64 / RATE as f64;
-            let discard = (((age - Self::LAG - history) * self.rate as f64).round() as usize)
+            let discard = (((age - self.target_lag - history) * self.rate as f64).round() as usize)
                 .min(input.slots() - count);
             if discard > 0 {
                 input.read_chunk(discard)?.commit_all();
                 age = stamp::seconds(mic, input.peek()?.time(self.rate));
             }
-            if age < Self::LAG + history - 0.5 / self.rate as f64 {
+            if age < self.target_lag + history - 0.5 / self.rate as f64 {
                 return Ok(false);
             }
             // Some hosts deliver loopback in longer bursts. Accept a bounded
             // older origin if that is all that has arrived. Fix the new phase
             // once, rather than modulating the resampler on every callback.
-            self.lag = age - history;
-            if self.lag > Self::MAX_LAG {
+            if age - history > Self::MAX_LAG {
                 input.read_chunk(count)?.commit_all();
                 return Ok(false);
             }
+            self.lag = age - history;
             offset = 0.;
         }
         let take = count.min(input.slots());
@@ -481,6 +524,14 @@ impl ReferenceClock {
         };
         self.converter
             .process_into_buffer(&[&*samples], std::slice::from_mut(render), None)?;
+        // Short gaps advance the echo history with silence. If the same
+        // stream resumes in phase, keep its converged room filter.
+        let reset = !self.running
+            && self.last_output.is_none_or(|(time, lag)| {
+                mic.saturating_duration_since(time) > Duration::from_millis(100)
+                    || (self.lag - lag).abs() > 1.5 / self.rate as f64
+            });
+        self.last_output = Some((mic, self.lag));
         self.running = true;
         // Correct long-term sample clock error, ignoring short delivery bursts.
         self.error += 0.01 * (offset - self.error);
@@ -488,7 +539,7 @@ impl ReferenceClock {
         let trim = (0.25 * self.error + self.integral).clamp(-0.002, 0.002);
         self.converter
             .set_resample_ratio_relative(1.0 - trim, true)?;
-        Ok(std::mem::take(&mut self.reacquire))
+        Ok(reset)
     }
 }
 
@@ -601,6 +652,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn silent_render(reset: bool) -> Render {
+        Render {
+            samples: [0.; HOP],
+            reset,
+            alignment: ALIGNMENT_SAMPLES,
+        }
+    }
 
     fn speech_fixture() -> Result<Vec<f32>> {
         let wav = hound::WavReader::new(std::io::Cursor::new(include_bytes!(
@@ -771,7 +830,7 @@ mod tests {
                 });
                 let (frame, levels) = pipeline.process_frame(&raw, params, true, |input| {
                     echo.as_mut()
-                        .map(|echo| echo.process(input, Some(([0.0; HOP], false))))
+                        .map(|echo| echo.process(input, Some(silent_render(false))))
                 })?;
                 let [input_db, output_db] = levels.stages[0];
                 assert_eq!(input_db, output_db, "Silent AEC graph, block {hop}");
@@ -811,7 +870,7 @@ mod tests {
                     std::array::from_fn(|i| speech.get(hop * HOP + i).copied().unwrap_or_default());
                 let (frame, _) = pipeline.process_frame(&raw, params, false, |input| {
                     echo.as_mut()
-                        .map(|echo| echo.process(input, Some(([0.0; HOP], false))))
+                        .map(|echo| echo.process(input, Some(silent_render(false))))
                 })?;
                 output.extend(frame);
             }
@@ -852,7 +911,7 @@ mod tests {
                     0.0
                 }
             });
-            let reference = (2..7).contains(&hop).then_some(([0.0; HOP], hop == 2));
+            let reference = (2..7).contains(&hop).then_some(silent_render(hop == 2));
             let frame = processor.process(&frame, reference);
             assert_eq!(frame.input, frame.output);
             output.extend(frame.output);
@@ -882,7 +941,7 @@ mod tests {
             let start = Instant::now();
             for hop in 0..24 {
                 let at = start + Duration::from_millis(hop as u64 * 10);
-                // Three missing 10 ms packets force a reference restart.
+                // Three missing packets require re-priming, but the phase is unchanged.
                 if !(8..11).contains(&hop) {
                     let samples = |frequency: f32, gain: f32| -> Vec<f32> {
                         (0..chunk)
@@ -915,7 +974,7 @@ mod tests {
                     assert!((mixed[i] - (a[i] + b[i]) * 0.5).abs() < 1e-6);
                 }
             }
-            assert_eq!(resets, 2);
+            assert_eq!(resets, 1);
         }
         Ok(())
     }
@@ -1004,6 +1063,133 @@ mod tests {
                 assert_eq!(reference[0], reference[1], "{rate} Hz, hop {i}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_late_batches_keep_short_echo_paths_causal() -> Result<()> {
+        let origin = Instant::now();
+        for rate in [44_100, 48_000, 96_000] {
+            for batch in [4, 5, 6] {
+                let mut clock = ReferenceClock::new(rate)?;
+                let (mut tx, mut rx) = RingBuffer::new(rate / 4);
+                let mut processor = ReferenceProcessor::new();
+                let mut sent = 0;
+                let mut resets = 0;
+                for i in 0..180 {
+                    let end = (i + 1) / batch * batch * (rate / 100);
+                    fill_input(&mut tx, origin, sent, end, rate)?;
+                    sent = end;
+                    let mut samples = [0.; HOP];
+                    let reset = clock.read(
+                        &mut rx,
+                        &mut samples,
+                        origin + stamp::duration(i * HOP, RATE),
+                    )?;
+                    resets += usize::from(reset);
+                    let mic = std::array::from_fn(|j| (i * HOP + j) as f32 / RATE as f32);
+                    let frame = processor.process(&mic, Some(clock.block(samples, reset)));
+                    if i < 30 {
+                        continue;
+                    }
+                    assert!(
+                        clock.running && clock.gap == 0,
+                        "{rate} Hz, batch {batch}, hop {i}"
+                    );
+                    let expected = ALIGNMENT_SAMPLES + (batch - 3) * HOP;
+                    assert!(processor.alignment.abs_diff(expected) <= 2);
+                    let first = i * HOP - processor.alignment - AEC_DELAY;
+                    for (j, &sample) in frame.output.iter().enumerate() {
+                        assert_eq!(sample, (first + j) as f32 / RATE as f32);
+                    }
+                    // The loopback ramp must be slightly newer than the mic
+                    // even for a speaker almost touching the microphone.
+                    let capture = (i * HOP - processor.alignment) as f32 / RATE as f32;
+                    let lead = (samples[0] - capture + 0.5).rem_euclid(1.) - 0.5;
+                    assert!((0.002..0.004).contains(&lead), "render lead {lead}");
+                }
+                assert_eq!(resets, 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_loopback_cancels_a_nearby_speaker_and_preserves_local_speech() -> Result<()> {
+        let origin = Instant::now();
+        let voice = speech_fixture()?;
+        let mut seed = 0xb392_c507_u32;
+        let speaker: Vec<_> = (0..4 * RATE)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as i32 as f32 * 1.0e-10
+            })
+            .collect();
+        let (mut tx, mut rx) = RingBuffer::new(RATE / 4);
+        let mut clock = ReferenceClock::new(RATE)?;
+        let mut processor = ReferenceProcessor::new();
+        processor.attach()?;
+        let mut dry = Vec::new();
+        let mut wet = Vec::new();
+        for i in 0..400 {
+            // A 50 ms packet batch and a 1.5 ms acoustic path.
+            if (i + 1) % 5 == 0 {
+                let end = (i + 1) * HOP;
+                let start = end - 5 * HOP;
+                tx.write_chunk_uninit(5 * HOP)?.fill_from_iter(
+                    (start..end).map(|j| stamp::Sample::new(speaker[j], origin, j)),
+                );
+            }
+            let mic = std::array::from_fn(|j| {
+                let t = i * HOP + j;
+                let echo = t.checked_sub(72).map_or(0., |k| 0.3 * speaker[k]);
+                let local = t.checked_sub(2 * RATE).and_then(|k| voice.get(k));
+                echo + local.copied().unwrap_or_default()
+            });
+            let mut r = [0.; HOP];
+            let reset = clock.read(&mut rx, &mut r, origin + stamp::duration(i * HOP, RATE))?;
+            let frame = processor.process(&mic, clock.running.then(|| clock.block(r, reset)));
+            dry.extend(frame.input);
+            wet.extend(frame.output);
+        }
+        let power = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+        assert!(power(&wet[RATE..2 * RATE]) < 0.01 * power(&dry[RATE..2 * RATE]));
+        let start = 2 * RATE + processor.alignment + AEC_DELAY;
+        let projection = voice
+            .iter()
+            .zip(&wet[start..])
+            .map(|(x, y)| x * y)
+            .sum::<f32>();
+        let gain = projection / power(&voice);
+        assert!((0.7..1.1).contains(&gain), "local speech gain {gain}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_short_in_phase_gap_keeps_the_room_filter() -> Result<()> {
+        let origin = Instant::now();
+        let mut clock = ReferenceClock::new(RATE)?;
+        let (mut tx, mut rx) = RingBuffer::new(RATE / 4);
+        let mut resets = Vec::new();
+        for i in 0..150 {
+            if !(20..25).contains(&i) && !(60..90).contains(&i) {
+                fill_input(&mut tx, origin, i * HOP, (i + 1) * HOP, RATE)?;
+            }
+            let mic = origin + stamp::duration(i * HOP, RATE);
+            let mut r = [0.; HOP];
+            if clock.read(&mut rx, &mut r, mic)? {
+                resets.push(i);
+            }
+            assert_eq!(clock.block(r, false).alignment, ALIGNMENT_SAMPLES);
+            if i == 40 || i == 110 {
+                assert!(clock.running);
+            }
+        }
+        assert_eq!(resets.len(), 2);
+        assert_eq!(resets[0], 3);
+        assert!(resets[1] >= 90);
         Ok(())
     }
 

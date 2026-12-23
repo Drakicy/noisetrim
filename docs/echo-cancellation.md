@@ -4,17 +4,19 @@ Select the playback device that actually drives the speakers. Enable **Echo canc
 
 - **Waiting for playback** means the device opened and NoiseTrim is waiting for enough loopback audio. A silent device can also send valid packets containing zeros.
 - **Speaker unavailable** means the reference could not be opened or is still connecting. NoiseTrim keeps the microphone running at the same processing delay. The reference worker retries independently.
-- With **System default**, changing the playback device starts a new echo path. The current microphone timeline is preserved.
+- With **System default**, changing the playback device starts a new echo path. NoiseTrim keeps audio flowing and crossfades to the new timing if it changes.
 
 ## Processing
 
-The worker processes mono blocks of 480 samples. It applies the optional rumble filter, echo cancellation, DPDFNet, then the output adjustment and peak protection. Echo cancellation adds 25 ms for alignment and 2 ms for synthesis. Enabling DPDFNet adds another 50 ms. These figures exclude audio device and host buffers.
+The worker processes mono blocks of 480 samples. It applies the optional rumble filter, echo cancellation, DPDFNet, then the output adjustment and peak protection. Echo cancellation normally adds 25 ms for alignment and 2 ms for synthesis. Enabling DPDFNet adds another 50 ms. These figures exclude audio device and host buffers.
+
+Some drivers deliver playback in batches too late for normal alignment. When late packets repeatedly overlap a gap, NoiseTrim measures how much audio was missing and increases the buffer for that stream. It moves the microphone and speaker timelines together, crossfading over one block. The extra delay is bounded at 39 ms. In timestamped tests, batches arriving every 10, 20 or 30 ms needed no extra delay. Batches arriving every 40, 50 or 60 ms needed about 10, 20 or 30 ms respectively. Reopening loopback starts a fresh measurement.
 
 1. Timestamp the first sample in each packet from its reported age on a common monotonic clock. Use packet length when a usable device timestamp is unavailable. Follow sample counts through short callback bursts. If the measured position stays more than 32 ms ahead of the counted samples for 60 ms, re-anchor the stream. Discard discontinuous audio before resampling.
-2. Select playback samples for the **capture timestamp**. A slow rate correction follows independent device clocks. A short gap is padded only for the missing samples, and late copies are discarded. Long gaps restart alignment. The audio worker never waits for the reference.
+2. Select playback samples for the **capture timestamp**. A slow rate correction follows independent device clocks. Fill missing samples with silence and discard late copies. Keep the learned room response when a brief interruption ends in phase. Reset it on a long gap or a change of timing. The audio worker never waits for the reference.
 3. Locate the acoustic path by phase-weighted cross-correlation. Search up to one second of past audio using overlapping windows. Confirm a change before moving the reference. This history adds no microphone delay.
 4. Predict the linear echo with a partitioned frequency-domain Kalman filter covering 160 ms of reflections. Adapt a second filter in the background. Promote it only when its residual improves on both the microphone and the current estimate.
-5. Apply the [causal speech and echo model](../src/dsp/echo/SOURCE.md) to the residual. Interpolate the 48 band gains and synthesize only the correction. The speech estimate softens the mask during double-talk. It never switches off the microphone.
+5. Apply the [causal speech and echo model](../src/dsp/echo/SOURCE.md) to the residual. Interpolate the 48 band gains and synthesize only the correction. The speech estimate eases suppression during double-talk. With very little evidence of local speech, the mask suppresses residual playback more strongly, including energy above 8 kHz. A missing or uncorrelated reference still allows local audio through.
 
 ## Limits
 

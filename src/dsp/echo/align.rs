@@ -25,6 +25,8 @@ pub(super) struct Aligner {
     fft: Fft,
     cross: Box<[Complex32]>,
     phase: usize,
+    render_left: usize,
+    scanning: bool,
     write: usize,
     scan: usize,
     frames: usize,
@@ -46,6 +48,8 @@ impl Aligner {
             fft: Fft::new(SIZE),
             cross: vec![Complex32::default(); SIZE / 2 + 1].into_boxed_slice(),
             phase: 2,
+            render_left: 0,
+            scanning: false,
             write: 0,
             scan: 0,
             frames: 0,
@@ -64,6 +68,8 @@ impl Aligner {
         self.render.fill(0.);
         self.mic.fill(0.);
         self.phase = 2;
+        self.render_left = 0;
+        self.scanning = false;
         self.write = 0;
         self.scan = 0;
         self.frames = 0;
@@ -197,10 +203,23 @@ impl Aligner {
                 self.candidate = None;
             }
         }
+        // A silent loopback can still deliver a packet every hop. Once
+        // the entire history is zero the correlation is known to be zero.
+        self.render_left = if render.iter().any(|&v| v != 0.) {
+            HISTORY.div_ceil(HOP)
+        } else {
+            self.render_left.saturating_sub(1)
+        };
         self.phase = (self.phase + 1) % PERIOD;
+        if self.phase == 0 {
+            // Make one decision for all three phases, even if playback
+            // starts or stops in the middle of a scan.
+            self.scanning = self.render_left != 0;
+        }
         // Spread the two forward FFTs and the inverse over three callbacks.
         let mut reset = false;
         match self.phase {
+            _ if !self.scanning => {}
             0 => {
                 if self.frames > RANGE / HOP && self.since_hit > 4 * PERIOD {
                     self.scan = EXTENSION - self.scan;
@@ -233,6 +252,29 @@ impl Aligner {
 mod tests {
     use super::*;
     use crate::dsp::RATE;
+
+    #[test]
+    fn a_silent_reference_sleeps_and_resumes_on_a_complete_scan() -> Result<()> {
+        let mut align = Aligner::new();
+        let silence = [0.; HOP];
+        for _ in 0..PERIOD - 2 {
+            align.push(&silence, &silence)?;
+        }
+        assert_eq!(align.phase, 0);
+        // Resuming in phase 1 must not use a previous scan's spectrum.
+        let impulse = std::array::from_fn(|i| f32::from(i == 0));
+        align.push(&silence, &impulse)?;
+        assert!(!align.scanning);
+        for _ in 1..PERIOD {
+            align.push(&silence, &silence)?;
+        }
+        assert!(align.scanning);
+        for _ in 0..HISTORY.div_ceil(HOP) + PERIOD {
+            align.push(&silence, &silence)?;
+        }
+        assert!(!align.scanning);
+        Ok(())
+    }
 
     #[test]
     fn follows_short_and_long_paths_across_ring_wraps() -> Result<()> {

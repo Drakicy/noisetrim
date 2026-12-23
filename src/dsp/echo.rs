@@ -170,6 +170,12 @@ impl EchoCancellation {
         if self.filter.suspended || (!self.filter.trusted && !self.align.recent()) {
             return Ok(self.release(output));
         }
+        // A weak linear prediction at high frequencies can make residual
+        // playback look like a local consonant. Ease the mask and restore
+        // full treble protection as soon as the speech head detects speech.
+        let activity = self.mask.activity;
+        let attenuation = 1. - 0.68 * (1. - activity / 0.12).max(0.).powi(2);
+        let treble_protection = 1. - 0.85 * (1. - 5. * activity).max(0.);
         let mut j = 0;
         for (k, v) in self.fft.bins.iter_mut().enumerate() {
             while j + 1 < CENTER.len() && CENTER[j + 1] <= k as f32 {
@@ -183,12 +189,13 @@ impl EchoCancellation {
             // Ease suppression continuously as the speech head becomes
             // confident. Keep strong evidence of echo suppressible even
             // during double-talk, where blanket gain floors leak playback.
-            gain /= 1. - 0.65 * self.mask.activity * (1. - gain);
+            gain /= 1. - 0.65 * activity * (1. - gain);
+            gain *= attenuation;
             // Preserve narrow near-end components that dominate their bins.
             let echo = y[k].norm_sqr();
             let residual = e[k].norm_sqr();
             let protect = if k >= 160 {
-                (0.1 * residual / (echo + 1e-8)).min(1.)
+                treble_protection * (0.1 * residual / (echo + 1e-8)).min(1.)
             } else {
                 0.
             };

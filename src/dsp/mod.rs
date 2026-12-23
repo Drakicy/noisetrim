@@ -159,6 +159,19 @@ impl Delay {
         self.next = 0;
     }
 
+    /// Read a past block without advancing the write position. Both ends of
+    /// a delay change must refer to the same point on the microphone clock.
+    pub(crate) fn tap(&self, delay: usize) -> Frame {
+        let len = self.samples.len();
+        assert!((HOP..=len).contains(&delay));
+        let start = (self.next + len - delay) % len;
+        let first = HOP.min(len - start);
+        let mut frame = [0.; HOP];
+        frame[..first].copy_from_slice(&self.samples[start..start + first]);
+        frame[first..].copy_from_slice(&self.samples[..HOP - first]);
+        frame
+    }
+
     pub(crate) fn push(&mut self, mut input: Frame) -> Frame {
         let delay = self.samples.len();
         if delay < HOP {
