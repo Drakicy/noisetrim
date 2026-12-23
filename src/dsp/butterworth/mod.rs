@@ -35,6 +35,12 @@ impl HighPass {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.band = 0.0;
+        self.low = 0.0;
+        self.tuning = self.target;
+    }
+
     pub fn process(&mut self, frame: &mut Frame) {
         // Keep the integrators continuous. Small adjustments finish in one
         // hop. Limit larger sweeps to a 4:3 frequency ratio per hop so the

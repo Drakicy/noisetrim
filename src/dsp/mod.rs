@@ -228,6 +228,19 @@ impl Pipeline {
         self.denoiser = Some(denoiser);
     }
 
+    /// Drop buffered audio after a long capture interruption without
+    /// rebuilding the model or changing the user's controls.
+    pub(crate) fn clear_history(&mut self) {
+        self.high_pass.clear();
+        self.dry_delay.clear();
+        if let Some(model) = &mut self.denoiser {
+            model.reset();
+        }
+        self.denoiser_mix = 0.;
+        self.denoiser_warmup = dpdfnet::DELAY_HOPS;
+        self.output_gain.clear();
+    }
+
     /// Steady-state DPDFNet delay for the most recently applied settings.
     pub fn delay_samples(&self) -> usize {
         if self.denoiser_delay_mix > 0.0 {
@@ -348,6 +361,37 @@ pub(crate) fn blend(dry: &Frame, wet: &mut Frame, mix: &mut f32, target: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_history_after_a_stall_matches_a_fresh_capture() -> Result<()> {
+        let params = Params {
+            attenuation: 12,
+            output_gain_db: 12,
+            ..Params::default()
+        };
+        let mut fresh = Pipeline::new(params)?;
+        let mut resumed = fresh.clone();
+        let loud = std::array::from_fn(|i| (i as f32 * 0.13).sin());
+        for _ in 0..20 {
+            resumed.process(&loud, params)?;
+        }
+        let silence = [0.; HOP];
+        let stale = resumed.clone().process(&silence, params)?.0;
+        assert!(stale.iter().any(|v| v.abs() > 0.01));
+        resumed.clear_history();
+        for i in 0..15 {
+            let input = if i < 6 {
+                silence
+            } else {
+                loud.map(|x| x * 0.001)
+            };
+            assert_eq!(
+                resumed.process(&input, params)?.0,
+                fresh.process(&input, params)?.0
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn echo_canceller_receives_high_pass_filtered_capture() {

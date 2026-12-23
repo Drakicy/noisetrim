@@ -35,7 +35,7 @@ use playback_queue::GraphLead;
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
-    dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
+    dsp::{DELAY_SAMPLES, FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
     resample::{Converter, Drift},
 };
 
@@ -1256,7 +1256,16 @@ impl Active {
         })
     }
 
-    fn reset_capture(&mut self, echo: &mut echo_reference::EchoReference) -> Result<()> {
+    fn reset_capture(
+        &mut self,
+        echo: &mut echo_reference::EchoReference,
+        at: Instant,
+    ) -> Result<()> {
+        // Keep speech buffered across small gaps. After a jump longer than
+        // DPDFNet's entire delay, even the newest buffered sample is stale.
+        if self.input_clock.gap_seconds(at) >= DELAY_SAMPLES as f64 / RATE as f64 {
+            self.pipeline.clear_history();
+        }
         self.fill = 0;
         self.frame_time = None;
         self.input_clock = stamp::CaptureClock::default();
@@ -1287,7 +1296,8 @@ impl Active {
             let excess = backlog - keep;
             self.input.read_chunk(excess)?.commit_all();
             meters.input_dropped.fetch_add(excess as u32, Relaxed);
-            self.reset_capture(echo)?;
+            let at = self.input.peek()?.time(self.input_rate);
+            self.reset_capture(echo, at)?;
         }
         let count = self.input_buffer.len();
         if self.input.slots() < count {
@@ -1296,12 +1306,13 @@ impl Active {
         let discarded = stamp::discard_gap(&mut self.input, count, self.input_rate)?;
         if discarded > 0 {
             meters.input_dropped.fetch_add(discarded as u32, Relaxed);
-            self.reset_capture(echo)?;
+            let at = self.input.peek()?.time(self.input_rate);
+            self.reset_capture(echo, at)?;
             return Ok(true);
         }
         let at = stamp::read(&mut self.input, &mut self.input_buffer, self.input_rate)?;
-        if self.input_clock.gap(at) {
-            self.reset_capture(echo)?;
+        if self.input_clock.gap_seconds(at) > 0.002 {
+            self.reset_capture(echo, at)?;
         }
         let mut samples = if let Some(converter) = &mut self.input_converter {
             converter.run(&self.input_buffer)?

@@ -19,6 +19,10 @@ impl OutputGain {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.peak_gain = 1.0;
+    }
+
     pub(super) fn apply(&mut self, mut frame: Frame, db: i32) -> Frame {
         if self.db != db {
             let next_gain = gain_factor(db);

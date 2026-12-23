@@ -161,9 +161,8 @@ pub(super) struct CaptureClock {
 }
 
 impl CaptureClock {
-    pub fn gap(&self, at: Instant) -> bool {
-        self.next
-            .is_some_and(|next| seconds(at, next).abs() > 0.002)
+    pub fn gap_seconds(&self, at: Instant) -> f64 {
+        self.next.map_or(0., |next| seconds(at, next).abs())
     }
     pub fn convert(
         &mut self,
@@ -292,7 +291,7 @@ mod tests {
                     packet[50] = 1.;
                 }
                 let at = start + duration(k * size, rate);
-                assert!(!clock.gap(at));
+                assert!(clock.gap_seconds(at) <= 0.002);
                 let out = converter.run(&packet)?;
                 let begin = clock.convert(at, size, rate, out.len());
                 assert!(seconds(begin, start + duration(n, 48_000)).abs() < 1e-8);
@@ -309,7 +308,7 @@ mod tests {
                 peak.abs_diff(expected) <= 3,
                 "{rate} Hz, impulse {peak}, expected {expected}"
             );
-            assert!(clock.gap(start + Duration::from_secs(2)));
+            assert!(clock.gap_seconds(start + Duration::from_secs(2)) > 1.);
         }
         Ok(())
     }
