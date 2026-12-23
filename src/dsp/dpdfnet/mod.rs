@@ -38,15 +38,19 @@ impl InputLevel {
             });
         let current = energy / HOP as f32;
         // A loud transient can otherwise hide a soft voice for seconds.
+        // Start fast recovery only from a loud level (−20 dBFS or more).
         // Require a sustained 25 dB drop at the microphone itself, so
         // successful echo cancellation cannot trigger a rapid boost.
+        let loud_or_recovering = self.power >= 0.01 || self.quiet_hops != 0;
         let quiet = self.power * 0.003_162_278;
-        self.quiet_hops =
-            if current < quiet && before_echo.is_none_or(|mic| mean_power(mic) < quiet) {
-                self.quiet_hops.saturating_add(1)
-            } else {
-                0
-            };
+        self.quiet_hops = if loud_or_recovering
+            && current < quiet
+            && before_echo.is_none_or(|mic| mean_power(mic) < quiet)
+        {
+            self.quiet_hops.saturating_add(1)
+        } else {
+            0
+        };
         let held = if self.quiet_hops > 5 {
             // After 50 ms, recover up to 2 dB per hop from unity gain.
             self.power.min(TARGET_RMS * TARGET_RMS) * 0.630_957_37
@@ -273,6 +277,10 @@ fn level_recovery_requires_a_sustained_drop_before_echo_cancellation() {
     let loud = [0.2; HOP];
     let silence = [0.; HOP];
     let mut level = InputLevel::default();
+    assert_eq!(level.gain(&[0.05; HOP], None), 1.);
+    for _ in 0..20 {
+        assert_eq!(level.gain(&silence, None), 1.);
+    }
     assert_eq!(level.gain(&loud, None), 1.);
     for _ in 0..50 {
         assert_eq!(level.gain(&silence, Some(&loud)), 1.);
