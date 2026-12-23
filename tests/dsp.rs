@@ -291,3 +291,42 @@ fn manual_output_gain_preserves_peak_protection() {
     assert!(limited.iter().all(|sample| sample.abs() <= 0.892));
     assert!(limited.iter().any(|sample| sample.abs() > 0.80));
 }
+
+#[test]
+fn live_cutoff_changes_reject_dc_and_limit_transients() {
+    let mut dc = HighPass::new(40.0);
+    for _ in 0..20 {
+        dc.process(&mut [0.2; HOP]);
+    }
+    for cutoff in [200.0, 40.0, 80.0] {
+        let mut constant = [0.2; HOP];
+        dc.set_cutoff(cutoff);
+        dc.process(&mut constant);
+        assert!(constant.iter().all(|sample| sample.abs() < 1e-6));
+    }
+
+    // Orthogonal phases bound the peak at any starting phase of the tone.
+    for (hz, limit) in [(100.0, 1.04), (150.0, 1.03), (500.0, 1.01), (1_300.0, 1.01)] {
+        let mut sin = HighPass::new(200.0);
+        let mut cos = sin.clone();
+        let mut peak = 0.0_f32;
+        for hop in 0..20 {
+            if hop == 10 {
+                sin.set_cutoff(40.0);
+                cos.set_cutoff(40.0);
+            }
+            let phase = |i| std::f64::consts::TAU * hz * (hop * HOP + i) as f64 / RATE as f64;
+            let mut s = std::array::from_fn(|i| phase(i).sin() as f32);
+            let mut c = std::array::from_fn(|i| phase(i).cos() as f32);
+            sin.process(&mut s);
+            cos.process(&mut c);
+            if hop >= 10 {
+                for (a, b) in s.into_iter().zip(c) {
+                    peak = peak.max(a.hypot(b));
+                }
+            }
+        }
+        eprintln!("200 to 40 Hz at {hz} Hz, peak {peak:.4}");
+        assert!(peak < limit);
+    }
+}
