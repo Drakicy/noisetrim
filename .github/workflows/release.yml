@@ -158,6 +158,18 @@ jobs:
           trap 'rm -f -- "$binary" "$notes"' EXIT
           unzip -p "$windows" noisetrim.exe > "$binary"
           file "$binary" | grep -Eq 'PE32\+.*x86-64'
+          packages=("$linux" "$linux.sha256" "$windows" "$windows.sha256")
+          # Updaters through 1.4.0 require the old filename. Only this bridge
+          # release needs a second ZIP. The app renames the model on launch.
+          if [[ "$version" == 1.4.1 ]]; then
+            upgrade="noisetrim-$version-upgrade-windows-x64.zip"
+            cp "$windows" "$upgrade"
+            printf '@ resources/echo-weights.f32\n@=resources/localvqe-weights.f32\n' | zipnote -w "$upgrade"
+            unzip -t "$upgrade"
+            unzip -p "$upgrade" resources/localvqe-weights.f32 | cmp - ../src/dsp/echo/weights.f32
+            sha256sum "$upgrade" > "$upgrade.sha256"
+            packages+=("$upgrade" "$upgrade.sha256")
+          fi
           if [[ -n "$RELEASE_NOTES" ]]; then
             printf '%s\n\n' "$RELEASE_NOTES" > "$notes"
           fi
@@ -170,7 +182,7 @@ jobs:
             gh release create "$tag" --draft --target "$GITHUB_SHA" \
               --title "NoiseTrim $tag" --notes-file "$notes"
           fi
-          gh release upload "$tag" "$linux" "$linux.sha256" "$windows" "$windows.sha256" --clobber
+          gh release upload "$tag" "${packages[@]}" --clobber
           if [[ "$PUBLISH" == true ]]; then
             gh release edit "$tag" --draft=false
           fi
