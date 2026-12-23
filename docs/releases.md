@@ -9,10 +9,10 @@ The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It n
 Download the archive and checksum from the corresponding GitHub release. Run these commands in the directory containing both downloads.
 
 ```bash
-sha256sum -c noisetrim-1.3.2-linux-x86_64.tar.gz.sha256
-tar -xzf noisetrim-1.3.2-linux-x86_64.tar.gz
+sha256sum -c noisetrim-1.4.0-linux-x86_64.tar.gz.sha256
+tar -xzf noisetrim-1.4.0-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local"
-cp -a noisetrim-1.3.2-linux-x86_64/. "$HOME/.local/"
+cp -a noisetrim-1.4.0-linux-x86_64/. "$HOME/.local/"
 "$HOME/.local/bin/noisetrim"
 ```
 
