@@ -61,12 +61,11 @@ try {
         'noisetrim.exe' = $Binary
         'resources/dpdfnet.onnx' = 'src/dsp/dpdfnet/dpdfnet2_48khz_hr.onnx'
         'resources/dpdfnet-weights.f32.gz' = 'src/dsp/dpdfnet/native/weights.f32.gz'
-        # Older updaters require this exact archive path. Store the new model here.
-        'resources/localvqe-weights.f32' = 'src/dsp/echo/weights.f32'
+        'resources/echo-weights.f32' = 'src/dsp/echo/weights.f32'
         'LICENSES.txt' = $licenseBundle
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = Join-Path $repo "dist/noisetrim-$version-windows-x64.zip"
+    $zip = Join-Path $repo "dist/noisetrim-$version-windows-x64-portable.zip"
     $temporary = Join-Path $staging 'package.zip'
     $archive = [System.IO.Compression.ZipFile]::Open($temporary, 'Create')
     try {

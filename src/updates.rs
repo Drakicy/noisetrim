@@ -26,12 +26,12 @@ const GITHUB_REPOSITORY: &str = match option_env!("GITHUB_REPOSITORY") {
 };
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
-const WINDOWS_ZIP: &str = "-windows-x64.zip";
+// Keep this distinct from the fixed-layout ZIP requested by 1.3.1–1.4.0.
+const WINDOWS_ZIP: &str = "-windows-x64-portable.zip";
 const WINDOWS_PACKAGE_FILES: &[&str] = &[
     "resources/dpdfnet.onnx",
     "resources/dpdfnet-weights.f32.gz",
-    // Retain the archive member expected by 1.3.x when installing the new AEC.
-    "resources/localvqe-weights.f32",
+    "resources/echo-weights.f32",
     "LICENSES.txt",
 ];
 const USER_AGENT: &str = concat!("NoiseTrim/", env!("CARGO_PKG_VERSION"));
@@ -644,9 +644,23 @@ mod tests {
     }
 
     #[test]
+    fn portable_updates_skip_the_old_windows_resource_layout() {
+        let current = Version::new(1, 4, 1);
+        let legacy = "noisetrim-1.4.2-upgrade-windows-x64.zip";
+        let portable = "noisetrim-1.4.2-windows-x64-portable.zip";
+        assert!(
+            newest_update(&current, Platform::Windows, vec![release("v1.4.2", legacy)]).is_none()
+        );
+        let mut both = release("v1.4.2", legacy);
+        both.assets.extend(release("v1.4.2", portable).assets);
+        let update = newest_update(&current, Platform::Windows, vec![both]).unwrap();
+        assert_eq!(update.asset.name, portable);
+    }
+
+    #[test]
     fn prefers_a_windows_zip_with_a_matching_checksum() {
         let exe = "NoiseTrim-0.2.0-windows-x64.exe";
-        let zip = "NoiseTrim-0.2.0-windows-x64.zip";
+        let zip = "NoiseTrim-0.2.0-windows-x64-portable.zip";
         let mut both = release("v0.2.0", exe);
         both.assets.extend(release("v0.2.0", zip).assets);
         let select = |release| {
@@ -706,7 +720,7 @@ mod tests {
 
     #[test]
     fn stages_and_swaps_the_verified_windows_package_without_touching_settings() {
-        let name = "noisetrim-0.2.0-windows-x64.zip";
+        let name = "noisetrim-0.2.0-windows-x64-portable.zip";
         let executable = b"MZfixture";
         let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default()
@@ -736,11 +750,13 @@ mod tests {
         let target = dir.path().join("NoiseTrim.exe");
         let settings = dir.path().join("noisetrim.ron");
         let old_model = dir.path().join("resources/dpdfnet.onnx");
+        let obsolete = dir.path().join("resources/localvqe-weights.f32");
         let licenses = dir.path().join("LICENSES.txt");
         std::fs::write(&target, b"old executable").unwrap();
         std::fs::write(&settings, b"personal settings").unwrap();
         std::fs::create_dir_all(old_model.parent().unwrap()).unwrap();
         std::fs::write(&old_model, b"old model").unwrap();
+        std::fs::write(&obsolete, b"old echo model").unwrap();
         std::fs::write(&licenses, b"old licenses").unwrap();
 
         for (data, verified, fail_restart) in [
@@ -796,6 +812,8 @@ mod tests {
                 assert_eq!(std::fs::read(staged).unwrap(), executable);
                 let result = install::install_package(prepared.directory(), &target, || {
                     assert_eq!(std::fs::read(&target)?, executable);
+                    assert!(!obsolete.exists());
+                    assert!(dir.path().join("resources/echo-weights.f32").is_file());
                     for &entry in WINDOWS_PACKAGE_FILES {
                         assert_eq!(std::fs::read(dir.path().join(entry))?, entry.as_bytes());
                     }
@@ -813,6 +831,7 @@ mod tests {
                     );
                     assert_eq!(std::fs::read(&target).unwrap(), b"old executable");
                     assert_eq!(std::fs::read(&old_model).unwrap(), b"old model");
+                    assert_eq!(std::fs::read(&obsolete).unwrap(), b"old echo model");
                     assert_eq!(std::fs::read(&licenses).unwrap(), b"old licenses");
                 } else {
                     result.unwrap();

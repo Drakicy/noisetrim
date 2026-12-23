@@ -36,9 +36,9 @@ Latency is the measured time from the test input to the NoiseTrim virtual microp
 
 ## Install
 
-Get the Windows ZIP or Linux archive from [NoiseTrim Releases](https://github.com/Drakicy/NoiseTrim/releases).
+Get the Windows portable ZIP or Linux archive from [NoiseTrim Releases](https://github.com/Drakicy/NoiseTrim/releases).
 
-- **Windows x64** · Extract the ZIP into a writable folder and run `noisetrim.exe` on Windows 10 build 19041 or newer. Keep the `resources` folder next to the executable. Settings are saved next to it in `noisetrim.ron`.
+- **Windows x64** · Extract the ZIP ending in `-windows-x64-portable.zip` into a writable folder and run `noisetrim.exe` on Windows 10 build 19041 or newer. Keep the [three model files](docs/releases.md#windows-model-files) in `resources` next to the executable. Settings are saved next to it in `noisetrim.ron`.
 - **Linux x86-64** · Extract the archive and run `bin/noisetrim` from the extracted folder. The package targets glibc 2.39 or newer.
 
 ## Set up your microphone

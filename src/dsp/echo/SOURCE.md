@@ -2,7 +2,7 @@
 
 The adaptive filter and recurrent residual suppressor in this directory were developed for NoiseTrim. The model runs locally on the CPU at 48 kHz and uses 10 ms blocks. It has a shared encoder for 24 features per band, a 128-unit GRU, a local speech activity head and a residual mask head with neighboring-band context. It has 248,874 learned parameters. The activity target uses local energy relative to the speech level in each training sequence. Training combines binary cross-entropy with a speech-weighted mask loss.
 
-`weights.f32` contains little-endian float32 parameters exported from PyTorch. The SHA-256 digest is `4b0fd5f6c4b8d0b89b896387d28a3f9e9487d4cc04fabad23a813ed3b0b3b3db`. Windows portable builds use the historical archive name `resources/localvqe-weights.f32` for updater compatibility. The runtime verifies both size and digest.
+`weights.f32` contains little-endian float32 parameters exported from PyTorch. The SHA-256 digest is `4b0fd5f6c4b8d0b89b896387d28a3f9e9487d4cc04fabad23a813ed3b0b3b3db`. Windows portable builds load `resources/echo-weights.f32`. Linux embeds the same weights in the executable. The runtime verifies both size and digest.
 
 Training used cropped, scaled and mixed speech, simulated rooms, speaker distortion, and recorded microphone and playback pairs. Each of the 3,648 examples is eight seconds long. We reserved 304 for validation. The selected checkpoint was epoch 10 of 16. No training recordings are in this model file.
 

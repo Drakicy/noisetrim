@@ -9,10 +9,10 @@ The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It n
 Download the archive and checksum from the corresponding GitHub release. Run these commands in the directory containing both downloads.
 
 ```bash
-sha256sum -c noisetrim-1.4.0-linux-x86_64.tar.gz.sha256
-tar -xzf noisetrim-1.4.0-linux-x86_64.tar.gz
+sha256sum -c noisetrim-1.4.1-linux-x86_64.tar.gz.sha256
+tar -xzf noisetrim-1.4.1-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local"
-cp -a noisetrim-1.4.0-linux-x86_64/. "$HOME/.local/"
+cp -a noisetrim-1.4.1-linux-x86_64/. "$HOME/.local/"
 "$HOME/.local/bin/noisetrim"
 ```
 
@@ -31,9 +31,9 @@ Upload the archive and its `.sha256` file from `dist/` to the shared draft. Test
 
 ## Windows x64
 
-Extract the Windows x64 ZIP into a writable folder and run `noisetrim.exe`. It targets x64 Windows 10 build 19041 and later, including Windows 11. Keep `resources` with the executable. NoiseTrim saves your settings in `noisetrim.ron` next to the executable and uses defaults on a fresh extraction. If the executable's path changes, turn **Start with the system** off and on to register the new path. To route audio into other apps, choose a virtual audio cable's playback device in NoiseTrim.
+Extract the ZIP ending in `-windows-x64-portable.zip` into a writable folder and run `noisetrim.exe`. It targets x64 Windows 10 build 19041 and later, including Windows 11. Keep `resources` with the executable. NoiseTrim saves your settings in `noisetrim.ron` next to the executable and uses defaults on a fresh extraction. If the executable's path changes, turn **Start with the system** off and on to register the new path. To route audio into other apps, choose a virtual audio cable's playback device in NoiseTrim.
 
-The release workflow runs the Windows test suite from the extracted ZIP. For a live routing check, choose a virtual audio cable's playback device in NoiseTrim and record from the paired recording device. Keep the `-windows-x64.zip` suffix so NoiseTrim recognizes the update.
+The release workflow runs the Windows test suite from the extracted ZIP. For a live routing check, choose a virtual audio cable's playback device in NoiseTrim and record from the paired recording device. Keep the `-windows-x64-portable.zip` suffix so NoiseTrim 1.4.1 and later recognize the new layout.
 
 To build locally, use an x64 Developer PowerShell with the Windows SDK, Rust with the `x86_64-pc-windows-msvc` target, and `cargo-about` 0.9.3 installed with the `cli` feature. The ZIP in `dist` contains `noisetrim.exe`, `LICENSES.txt`, and the three model files at fixed paths under `resources`. The executable statically links the C runtime.
 
@@ -47,6 +47,14 @@ The build workflows use GitHub-hosted runners and GitHub’s built-in workflow t
 
 **Update now** uses the release archive and the matching `.sha256` asset. Publish both assets together for each platform. Windows updates replace the executable and its resources after the previous instance exits. The settings file stays in the installation folder. Install the first ZIP with the flat `resources` layout manually if upgrading from a standalone executable or v1.3.0. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install a build from that repository manually once to switch future update checks to it.
 
-### Echo model in the Windows ZIP
+### Windows model files
 
-The updater in NoiseTrim 1.3.x expects a ZIP member named `resources/localvqe-weights.f32`. The packaging script writes the current [NoiseTrim echo model](../src/dsp/echo/SOURCE.md) to that path. Its size and SHA-256 digest are verified by the application. Keep the executable and its model together when testing an update. Copying an older model under that filename will cause the application to continue on the aligned microphone path without echo cancellation.
+Keep the three files in `resources` next to `noisetrim.exe`. The app checks the model data before using it.
+
+| File | Purpose |
+| --- | --- |
+| `echo-weights.f32` | [NoiseTrim echo model](../src/dsp/echo/SOURCE.md) for 48 kHz echo cancellation |
+| `dpdfnet-weights.f32.gz` | Optimized DPDFNet inference on compatible CPUs |
+| `dpdfnet.onnx` | DPDFNet model validation and inference on CPUs without AVX2 or FMA |
+
+Version 1.4.1 also provides a one-time `-upgrade-windows-x64.zip` for the in-app updaters in 1.3.1, 1.3.2 and 1.4.0. Those updaters only extract the original filenames. This archive contains the same files as the portable ZIP with the echo model under its previous name. On first launch the app verifies the model and renames it to `echo-weights.f32`. If a manual extraction left both files, the app removes a recognized obsolete copy only after verifying the new file. Older versions can update through 1.4.1 before installing later portable releases. Keep the 1.4.1 upgrade ZIP and its checksum available for that step.

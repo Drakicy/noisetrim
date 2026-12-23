@@ -61,10 +61,8 @@ pub(super) fn read_packaged_weights(mut reader: impl std::io::Read) -> Result<Ve
 }
 
 fn load() -> Result<Vec<f32>> {
-    // 1.3.x updaters copy this exact ZIP member. Its contents are the new
-    // model, verified against this build, regardless of the legacy name.
     #[cfg(noisetrim_external_models)]
-    let bytes = read_packaged_weights(super::super::open_model_resource("localvqe-weights.f32")?)?;
+    let bytes = read_packaged_weights(super::super::open_model_resource(super::WEIGHTS_FILE)?)?;
     #[cfg(not(noisetrim_external_models))]
     let bytes: &[u8; BYTES] = include_bytes!("weights.f32");
     Ok(bytes

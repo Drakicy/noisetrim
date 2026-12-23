@@ -13,6 +13,6 @@ Linux uses fused assembly and Windows uses compiler intrinsics. Both can use
 AVX-VNNI or AVX512-VNNI dot products in 256-bit registers. The dispatcher
 checks CPU and operating system support before selecting a compiled variant.
 The native AVX2 kernels and the Tract ONNX runner cover older CPUs.
-The source and weights are covered by `native/LICENSE-Apache`.
+The ONNX model, native source and weights share the Apache 2.0 license in `src/dsp/dpdfnet/LICENSE-Apache`.
 
 The native backend loads the generated initial state directly. NoiseTrim’s model tests compare that state against the pinned ONNX export.

@@ -20,15 +20,27 @@ const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
 
 #[cfg(noisetrim_external_models)]
-fn open_model_resource(name: &str) -> Result<std::fs::File> {
+fn model_resources() -> Result<std::path::PathBuf> {
     use anyhow::Context;
 
     let exe = std::env::current_exe().context("Find the NoiseTrim executable")?;
-    let path = exe
+    Ok(exe
         .parent()
         .context("Find the NoiseTrim folder")?
-        .join("resources")
-        .join(name);
+        .join("resources"))
+}
+
+/// Migrate the portable package once the Windows instance lock is held.
+#[cfg(noisetrim_external_models)]
+pub fn prepare_model_resources() -> Result<()> {
+    echo::migrate_weights(&model_resources()?)
+}
+
+#[cfg(noisetrim_external_models)]
+fn open_model_resource(name: &str) -> Result<std::fs::File> {
+    use anyhow::Context;
+
+    let path = model_resources()?.join(name);
     std::fs::File::open(&path).with_context(|| format!("Open model resource {}", path.display()))
 }
 

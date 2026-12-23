@@ -18,6 +18,54 @@ type Spectrum = [Complex32; BINS];
 pub(crate) const AEC_DELAY: usize = 96;
 const LEFT: usize = HOP - AEC_DELAY;
 
+#[cfg(any(test, noisetrim_external_models))]
+const WEIGHTS_FILE: &str = "echo-weights.f32";
+
+// Updaters through 1.4.0 extract a fixed list of filenames. Their one-time
+// upgrade ZIP supplies the current model under the name they understand.
+#[cfg(any(test, noisetrim_external_models))]
+pub(super) fn migrate_weights(dir: &std::path::Path) -> Result<()> {
+    use ring::digest::{SHA256, digest};
+    use std::{fs, io::ErrorKind};
+
+    let legacy = dir.join("localvqe-weights.f32");
+    let meta = match legacy.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if !meta.is_file() || !dir.symlink_metadata()?.is_dir() {
+        return Ok(());
+    }
+
+    let current = dir.join(WEIGHTS_FILE);
+    let can_move = mask::read_packaged_weights(fs::File::open(&legacy)?).is_ok();
+    match current.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if can_move {
+                fs::rename(legacy, current)?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+        // A manual extraction over an older installation can leave both
+        // files. Only remove known NoiseTrim data beside a verified model.
+        Ok(file) if file.is_file() => {
+            const OLD_DIGEST: [u8; 32] = [
+                0x52, 0x12, 0x53, 0xfb, 0x44, 0x6f, 0x78, 0x70, 0x01, 0xf2, 0xd6, 0xc7, 0x53, 0x64,
+                0x22, 0x3d, 0x6f, 0xad, 0x1d, 0x86, 0xbf, 0x66, 0x27, 0x2a, 0xfa, 0xa1, 0x88, 0xbf,
+                0x91, 0xf5, 0x2f, 0x64,
+            ];
+            let known = can_move
+                || (meta.len() == 10_968
+                    && digest(&SHA256, &fs::read(&legacy)?).as_ref() == OLD_DIGEST);
+            if known && mask::read_packaged_weights(fs::File::open(current)?).is_ok() {
+                fs::remove_file(legacy)?;
+            }
+        }
+        Ok(_) => {}
+    }
+    Ok(())
+}
+
 pub(crate) struct EchoCancellation {
     align: Aligner,
     filter: Filter,
@@ -175,9 +223,44 @@ mod tests {
     use crate::dsp::{Delay, EchoFrame, Params, Pipeline, RATE, rms};
 
     #[test]
+    fn upgrades_verified_echo_weights_and_cleans_only_known_duplicates() -> Result<()> {
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("localvqe-weights.f32");
+        let current = dir.path().join(WEIGHTS_FILE);
+        let model = include_bytes!("echo/weights.f32");
+        let migrate = || migrate_weights(dir.path());
+
+        fs::write(&legacy, b"unrelated file")?;
+        migrate()?;
+        assert!(!current.exists());
+        fs::write(&legacy, model)?;
+        migrate()?;
+        migrate()?;
+        assert!(!legacy.exists());
+        assert_eq!(fs::read(&current)?, model.as_slice());
+
+        fs::write(&legacy, model)?;
+        fs::write(&current, b"unverified")?;
+        migrate()?;
+        assert_eq!(fs::read(&current)?, b"unverified");
+        assert!(legacy.exists());
+        fs::write(&current, model)?;
+        migrate()?;
+        assert!(!legacy.exists());
+
+        fs::write(&legacy, [7; 10_968])?;
+        migrate()?;
+        assert_eq!(fs::read(&legacy)?, [7; 10_968]);
+        assert_eq!(fs::read(&current)?, model.as_slice());
+        Ok(())
+    }
+
+    #[test]
     fn packaged_weights_reject_truncation_and_changed_bytes() -> Result<()> {
         #[cfg(noisetrim_external_models)]
-        let file = super::super::open_model_resource("localvqe-weights.f32")?;
+        let file = super::super::open_model_resource(WEIGHTS_FILE)?;
         #[cfg(not(noisetrim_external_models))]
         let file = &include_bytes!("echo/weights.f32")[..];
         let mut bytes = mask::read_packaged_weights(file)?;

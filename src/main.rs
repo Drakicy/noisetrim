@@ -47,6 +47,10 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     };
+    #[cfg(noisetrim_external_models)]
+    if let Err(error) = noisetrim::dsp::prepare_model_resources() {
+        eprintln!("Prepare echo model: {error:#}");
+    }
     let reopen = match reopen::Reopen::publish(&data_dir) {
         Ok(reopen) => Some(reopen),
         Err(error) => {
