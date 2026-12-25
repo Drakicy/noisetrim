@@ -970,11 +970,12 @@ impl NoiseTrim {
                 });
             });
 
+            let installed = env!("CARGO_PKG_VERSION");
             let updates_supported = !matches!(self.updates.status, Status::Unsupported);
             ui.add_space(row_gap);
             control_row(ui, |ui| {
                 let label = "Update automatically";
-                ui.label(label);
+                ui.label(label).on_hover_text(format!("NoiseTrim {installed} is installed."));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let enabled = self.preferences.automatic_update_checks;
                     if let Some(next) = ui.add_enabled_ui(updates_supported, |ui| {
@@ -1020,10 +1021,10 @@ impl NoiseTrim {
                     button
                 };
                 let status = match &self.updates.status {
-                    Status::Idle => "Ready to check for updates".into(),
+                    Status::Idle => format!("{installed} is installed"),
                     Status::Checking => "Checking GitHub…".into(),
-                    Status::Current => "No newer release found".into(),
-                    Status::Available(update) => format!("Version {} is available", update.version),
+                    Status::Current => format!("{installed} is the latest version"),
+                    Status::Available(update) => format!("{installed} installed · {} available", update.version),
                     Status::Downloading(_) => "Downloading and verifying…".into(),
                     Status::Ready { update, .. } => format!("{} will install when idle", update.version),
                     Status::Restarting => "Installing update…".into(),
