@@ -5,6 +5,10 @@ mod align;
 mod fft;
 mod filter;
 mod mask;
+mod recovery;
+pub(super) use recovery::Recovery;
+#[cfg(test)]
+mod training;
 use super::{Delay, Frame, HOP};
 use align::Aligner;
 use anyhow::Result;
@@ -15,8 +19,8 @@ use realfft::num_complex::Complex32;
 
 const BINS: usize = HOP + 1;
 type Spectrum = [Complex32; BINS];
-pub(crate) const AEC_DELAY: usize = 96;
-const LEFT: usize = HOP - AEC_DELAY;
+const EDGE: usize = 96;
+const LEFT: usize = HOP - EDGE;
 
 #[cfg(any(test, noisetrim_external_models))]
 const WEIGHTS_FILE: &str = "echo-weights.f32";
@@ -66,6 +70,28 @@ pub(super) fn migrate_weights(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Information from the active AEC mask, time-aligned to the denoiser input.
+#[derive(Clone, Copy)]
+pub(crate) struct Speech {
+    pub(super) probability: f32,
+    pub(super) quality: f32,
+    pub(super) gains: [f32; 48],
+}
+
+struct Analysis {
+    features: mask::Features,
+    estimate: Spectrum,
+    residual: Spectrum,
+}
+
+/// Continuity of the loudspeaker reference at a microphone boundary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReferenceChange {
+    Continuous,
+    Recheck,
+    Restart,
+}
+
 pub(crate) struct EchoCancellation {
     align: Aligner,
     filter: Filter,
@@ -73,15 +99,13 @@ pub(crate) struct EchoCancellation {
     mask: Mask,
     previous: [Frame; 3],
     window: [f32; HOP * 2],
-    delay: Delay,
     direct: Delay,
-    tail: [f32; AEC_DELAY],
+    correction: [f32; BINS],
     applying_mask: bool,
+    gains: [f32; 48],
 }
 impl EchoCancellation {
     pub(crate) fn new() -> Result<Self> {
-        // Use the entire preceding hop for analysis but only overlap the last
-        // 2 ms for synthesis. The short right edge keeps the existing latency.
         use std::f32::consts::FRAC_PI_2;
         let window = std::array::from_fn(|i| {
             if i < LEFT {
@@ -89,7 +113,7 @@ impl EchoCancellation {
             } else if i < HOP + LEFT {
                 1.
             } else {
-                (FRAC_PI_2 * ((i - HOP - LEFT) as f32 + 0.5) / AEC_DELAY as f32).cos()
+                (FRAC_PI_2 * ((i - HOP - LEFT) as f32 + 0.5) / EDGE as f32).cos()
             }
         });
         Ok(Self {
@@ -99,85 +123,209 @@ impl EchoCancellation {
             mask: Mask::new()?,
             previous: [[0.; HOP]; 3],
             window,
-            delay: Delay::new(AEC_DELAY),
             direct: Delay::new(HOP / 2),
-            tail: [0.; AEC_DELAY],
+            correction: [0.; BINS],
             applying_mask: false,
+            gains: [0.; 48],
         })
     }
 
     fn reset_filter(&mut self) {
         self.filter.clear();
+        self.clear_analysis();
+    }
+
+    fn clear_analysis(&mut self) {
         self.mask.reset();
         self.direct.clear();
         self.previous.fill([0.; HOP]);
-        self.tail.fill(0.);
+        self.correction.fill(0.);
         self.applying_mask = false;
     }
 
-    // Only the previous correction belongs to these samples. While
-    // bypassed, preserve the dry tail through the first active block.
-    fn release(&mut self, mut output: Frame) -> Frame {
-        if self.applying_mask {
-            for (v, tail) in output.iter_mut().zip(self.tail) {
-                *v += tail;
-            }
-            self.tail.fill(0.);
-            self.applying_mask = false;
-        }
+    fn release(&mut self, output: Frame) -> Frame {
+        self.applying_mask = false;
         output
     }
 
-    pub(crate) fn reset_reference(&mut self) {
-        self.align.clear();
-        self.reset_filter();
+    pub(crate) fn idle(&self, bypassing: bool) -> bool {
+        self.align
+            .idle(bypassing, self.filter.suspended, self.filter.quality)
     }
 
-    fn analyse(&mut self, channel: usize, current: &Frame) -> Result<Spectrum> {
-        let prev = &mut self.previous[channel];
-        for ((a, &x), &w) in self
-            .fft
-            .time
-            .iter_mut()
-            .zip(prev.iter().chain(current))
-            .zip(&self.window)
-        {
-            *a = x * w;
+    pub(crate) fn speech(&self) -> Option<Speech> {
+        (self.applying_mask && self.filter.trusted).then_some(Speech {
+            probability: self.mask.activity,
+            quality: self.filter.quality,
+            gains: self.gains,
+        })
+    }
+
+    /// Choose the starting tap for the next observation. A real device
+    /// change or a long gap must start without any learned echo path.
+    pub(crate) fn reanchor(
+        &mut self,
+        change: ReferenceChange,
+        age: usize,
+        held: usize,
+        bypass: bool,
+    ) -> usize {
+        match change {
+            ReferenceChange::Continuous => held,
+            ReferenceChange::Recheck
+                if !bypass
+                    && self.filter.trusted
+                    && !self.filter.suspended
+                    && self.align.corroborated =>
+            {
+                let hold = self.align.hold(age, held, true);
+                // Discard both timelines and suspend the old filter until
+                // new input shows that it still reduces echo.
+                self.capture_gap();
+                hold
+            }
+            _ => {
+                self.align.clear();
+                self.reset_filter();
+                0
+            }
         }
-        *prev = *current;
+    }
+
+    pub(crate) fn capture_gap(&mut self) {
+        self.align.capture_gap();
+        self.filter.capture_gap();
+        self.clear_analysis();
+    }
+
+    // Current microphone samples stay in the flat part of the window.
+    // Taper 8 ms of history on the left and a 2 ms reflection of the
+    // current block on the right. This exposes even a late consonant to
+    // the mask without waiting for any sample from the next callback.
+    fn spectrum(&mut self, history: &Frame, current: &Frame) -> Result<Spectrum> {
+        for i in 0..LEFT {
+            self.fft.time[i] = history[EDGE + i] * self.window[i];
+        }
+        self.fft.time[LEFT..LEFT + HOP].copy_from_slice(current);
+        for i in 0..EDGE {
+            self.fft.time[LEFT + HOP + i] = current[HOP - 1 - i] * self.window[LEFT + HOP + i];
+        }
         self.fft.forward()?;
         Ok(self.fft.bins.as_ref().try_into().unwrap())
     }
 
-    pub(crate) fn process(&mut self, reference: &Frame, mic: &Frame) -> Result<Frame> {
-        let (render, jumped) = self.align.push(mic, reference)?;
-        if jumped {
+    fn analyse(&mut self, channel: usize, current: &Frame) -> Result<Spectrum> {
+        let history = std::mem::replace(&mut self.previous[channel], *current);
+        self.spectrum(&history, current)
+    }
+
+    /// Observe the microphone at the playback instant, then select the
+    /// most recent microphone block its measured acoustic path supports.
+    pub(crate) fn track(
+        &mut self,
+        reference: &Frame,
+        side: &Frame,
+        synced_mic: &Frame,
+        age: usize,
+        held: usize,
+    ) -> Result<([Frame; 2], usize, bool)> {
+        if self.filter.suspended {
+            self.align.suspend();
+        }
+        let jumped = self.align.track(synced_mic, reference, side)?;
+        let hold = self.align.hold(age, held, jumped);
+        let reset = jumped || hold != held;
+        if reset {
             self.reset_filter();
         }
-        let estimate = self.filter.run(&mut self.fft, &render, mic, &self.align)?;
+        Ok((self.align.aligned(age - hold), hold, reset))
+    }
+
+    fn analyze_frame(
+        &mut self,
+        render: &[Frame; 2],
+        mic: &Frame,
+    ) -> Result<(Frame, Option<Analysis>)> {
+        let speech = self.speech().map_or(0., |hint| hint.probability);
+        let estimate = self
+            .filter
+            .run(&mut self.fft, render, mic, &self.align, speech)?;
         let error = std::array::from_fn(|i| mic[i] - estimate[i]);
-        let mut output = self.delay.push(error);
-        let direct = self.direct.push(render);
+        let direct = self.direct.push(render[self.filter.dominant]);
         if self.filter.render_age > filter::PARTS {
             self.previous = [direct, estimate, error];
             self.mask.reset();
-            return Ok(self.release(output));
+            return Ok((error, None));
         }
         let x = self.analyse(0, &direct)?;
         let y = self.analyse(1, &estimate)?;
         let e = self.analyse(2, &error)?;
-        let gains = self.mask.predict(&x, &y, &e);
-        if self.filter.suspended || (!self.filter.trusted && !self.align.recent()) {
+        let features = self.mask.features(&x, &y, &e);
+        Ok((
+            error,
+            Some(Analysis {
+                features,
+                estimate: y,
+                residual: e,
+            }),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process(&mut self, reference: &Frame, mic: &Frame) -> Result<Frame> {
+        let (render, _, _) = self.track(reference, &[0.; HOP], mic, 0, 0)?;
+        self.cancel(&render, mic)
+    }
+
+    fn should_apply_mask(&self) -> bool {
+        !self.filter.suspended && (self.filter.trusted || self.align.recent())
+    }
+
+    pub(crate) fn cancel(&mut self, reference: &[Frame; 2], mic: &Frame) -> Result<Frame> {
+        let (mut output, analysis) = self.analyze_frame(reference, mic)?;
+        let Some(Analysis {
+            features,
+            estimate: y,
+            residual: e,
+        }) = analysis
+        else {
+            return Ok(self.release(output));
+        };
+        let gains = self.mask.predict(&features);
+        if !self.should_apply_mask() {
             return Ok(self.release(output));
         }
         // A weak linear prediction at high frequencies can make residual
         // playback look like a local consonant. Ease the mask and restore
         // full treble protection as soon as the speech head detects speech.
         let activity = self.mask.activity;
-        let attenuation = 1. - 0.68 * (1. - activity / 0.12).max(0.).powi(2);
-        let treble_protection = 1. - 0.85 * (1. - 5. * activity).max(0.);
+        let attenuation = 1. - 0.82 * (1. - activity / 0.12).max(0.).powi(2);
+        let treble_protection = 1. - 0.94 * (1. - 5. * activity).max(0.);
+        // The recurrent estimate can lag a sharp voice onset. Preserve a
+        // fraction of a transient well above the peak of an established
+        // speaker prediction. Never add back the predicted echo itself.
+        let mut local_peak = 0_f32;
+        if self.filter.trusted && self.filter.quality > 0.15 {
+            let mut speaker_peak = 0_f32;
+            for (&sample, &error) in mic.iter().zip(&output) {
+                speaker_peak = speaker_peak.max((sample - error).abs());
+                local_peak = local_peak.max(error.abs());
+            }
+            if speaker_peak > 0.001 {
+                local_peak = ((local_peak / speaker_peak - 6.) / 6.).clamp(0., 1.);
+            } else {
+                local_peak = 0.;
+            }
+        }
+        // A quiet loudspeaker can coincide with a prominent local
+        // high-frequency component even as the speech estimate falls.
+        // Compare with its own octave range, excluding the voice's bass.
+        const TREBLE: usize = 160;
+        let average =
+            e[TREBLE..].iter().map(|x| x.norm_sqr()).sum::<f32>() / (BINS - TREBLE) as f32;
         let mut j = 0;
-        for (k, v) in self.fft.bins.iter_mut().enumerate() {
+        let mut update = [0.; BINS];
+        for (k, v) in update.iter_mut().enumerate() {
             while j + 1 < CENTER.len() && CENTER[j + 1] <= k as f32 {
                 j += 1;
             }
@@ -189,35 +337,53 @@ impl EchoCancellation {
             // Ease suppression continuously as the speech head becomes
             // confident. Keep strong evidence of echo suppressible even
             // during double-talk, where blanket gain floors leak playback.
-            gain /= 1. - 0.65 * activity * (1. - gain);
+            gain /= 1. - 0.44 * activity * (1. - gain);
             gain *= attenuation;
             // Preserve narrow near-end components that dominate their bins.
             let echo = y[k].norm_sqr();
             let residual = e[k].norm_sqr();
-            let protect = if k >= 160 {
-                treble_protection * (0.1 * residual / (echo + 1e-8)).min(1.)
+            let protect = if k >= TREBLE {
+                // A narrow local peak must stand out from both the
+                // predicted echo in this bin and the surrounding treble.
+                let narrow = ((residual / (average + 1e-6) - 8.) / 12.).clamp(0., 1.);
+                let dominance = residual / (echo + 1e-8);
+                let local = if self.filter.trusted {
+                    narrow * (0.01 * dominance).min(1.)
+                } else {
+                    0.
+                };
+                local.max(treble_protection * (0.1 * dominance).min(1.))
             } else {
                 0.
             };
-            *v = e[k] * ((gain - 1.) * (1. - protect));
+            *v = (gain - 1.) * (1. - protect.max(0.25 * local_peak));
         }
-        // Transform only the correction. A unity mask leaves the linear
-        // residual bit-exact and never routes the dry signal through an FFT.
-        self.fft.inverse()?;
-        for (i, sample) in output.iter_mut().enumerate() {
-            let change = self.fft.time[LEFT + i];
-            if i < AEC_DELAY {
-                let c = self.window[HOP + LEFT + i];
-                if self.applying_mask {
-                    *sample += self.tail[i] + change * (1. - c * c);
-                }
-                self.tail[i] = self.fft.time[HOP + LEFT + i] * c;
-            } else if !self.applying_mask && i < 2 * AEC_DELAY {
-                *sample += change * ((i - AEC_DELAY + 1) as f32 / AEC_DELAY as f32);
-            } else {
-                *sample += change;
+        // Both gains act on the same samples. Crossfade the first two
+        // milliseconds to avoid clicks, never mixing in old audio.
+        if self.applying_mask {
+            for ((v, x), g) in self.fft.bins.iter_mut().zip(e).zip(self.correction) {
+                *v = x * g;
+            }
+            self.fft.inverse()?;
+            for (i, sample) in output[..EDGE].iter_mut().enumerate() {
+                let w = self.window[HOP + LEFT + i];
+                *sample += self.fft.time[LEFT + i] * w * w;
             }
         }
+        for ((v, x), g) in self.fft.bins.iter_mut().zip(e).zip(update) {
+            *v = x * g;
+        }
+        self.fft.inverse()?;
+        for (i, sample) in output.iter_mut().enumerate() {
+            let w = if i < EDGE {
+                self.window[HOP + LEFT + i]
+            } else {
+                0.
+            };
+            *sample += self.fft.time[LEFT + i] * (1. - w * w);
+        }
+        self.correction = update;
+        self.gains = gains;
         self.applying_mask = true;
         Ok(output)
     }
@@ -227,7 +393,38 @@ mod tests {
     use std::{f64::consts::TAU, io::Cursor};
 
     use super::*;
-    use crate::dsp::{Delay, EchoFrame, Params, Pipeline, RATE, rms};
+    use crate::dsp::{EchoFrame, Params, Pipeline, RATE, rms};
+
+    #[test]
+    fn short_clock_correction_rechecks_only_a_proven_filter() -> Result<()> {
+        for (change, bypass, trusted, expected) in [
+            (ReferenceChange::Recheck, false, true, true),
+            (ReferenceChange::Recheck, true, true, false),
+            (ReferenceChange::Recheck, false, false, false),
+            (ReferenceChange::Restart, false, true, false),
+        ] {
+            let mut echo = EchoCancellation::new()?;
+            echo.align.corroborated = true;
+            echo.align.confidence = 0.9;
+            echo.filter.suspended = false;
+            echo.filter.trusted = trusted;
+            echo.previous[1][12] = 0.5;
+            echo.applying_mask = true;
+            assert_eq!(
+                echo.reanchor(ReferenceChange::Continuous, HOP, HOP, false),
+                HOP
+            );
+            assert_eq!(echo.previous[1][12], 0.5);
+            let held = echo.reanchor(change, 2 * HOP, HOP, bypass);
+            assert_eq!(held, if expected { 2 * HOP } else { 0 });
+            assert_eq!(echo.filter.trusted, expected);
+            assert_eq!(echo.filter.suspended, expected);
+            assert!(!echo.align.corroborated);
+            assert!(echo.speech().is_none());
+            assert!(echo.previous.iter().flatten().all(|&x| x == 0.));
+        }
+        Ok(())
+    }
 
     #[test]
     fn upgrades_verified_echo_weights_and_cleans_only_known_duplicates() -> Result<()> {
@@ -289,13 +486,15 @@ mod tests {
         };
         let mut pipeline = Pipeline::with_denoiser(params, None);
         let mut aec = EchoCancellation::new().unwrap();
-        let mut alignment = Delay::new(AEC_DELAY);
         let mut output = Vec::new();
         for frame in microphone.as_chunks::<HOP>().0 {
             let (processed, levels) = pipeline
                 .process_frame(frame, params, true, |capture| {
                     Some(EchoFrame {
-                        input: alignment.push(*capture),
+                        pending: 0,
+                        alignment: 0,
+                        hint: None,
+                        input: *capture,
                         output: aec.process(&[0.0; HOP], capture).unwrap(),
                     })
                 })
@@ -303,9 +502,7 @@ mod tests {
             assert_eq!(levels.stages[0], [rms(&processed); 2]);
             output.extend(processed);
         }
-        let delay = AEC_DELAY;
-        assert!(output[..delay].iter().all(|sample| *sample == 0.0));
-        assert_eq!(output[delay..], microphone[..microphone.len() - delay]);
+        assert_eq!(output, microphone);
     }
 
     #[test]
@@ -342,7 +539,7 @@ mod tests {
         let start = 2 * RATE;
         let stop = 3 * RATE;
         let original = power(&capture[start..stop]);
-        let residual = power(&output[start + AEC_DELAY..stop + AEC_DELAY]);
+        let residual = power(&output[start..stop]);
         assert!(
             residual < 0.1 * original,
             "Treble echo energy ratio: {}",
@@ -394,15 +591,10 @@ mod tests {
             capture.extend(frame);
             cleaned.extend(aec.process(render, &frame)?);
         }
-        let energy = |start, stop| {
-            power(&cleaned[start + AEC_DELAY..stop + AEC_DELAY]) / power(&capture[start..stop])
-        };
+        let energy = |start, stop| power(&cleaned[start..stop]) / power(&capture[start..stop]);
         assert!(energy(RATE, 2 * RATE) < 0.1);
-        assert_eq!(
-            &cleaned[3 * RATE + AEC_DELAY..4 * RATE + AEC_DELAY],
-            &capture[3 * RATE..4 * RATE]
-        );
-        assert!(energy(9 * RATE / 2, 5 * RATE - AEC_DELAY) < 0.1);
+        assert_eq!(&cleaned[3 * RATE..4 * RATE], &capture[3 * RATE..4 * RATE]);
+        assert!(energy(9 * RATE / 2, 5 * RATE) < 0.1);
         Ok(())
     }
 
@@ -423,7 +615,6 @@ mod tests {
         };
         let mut pipeline = Pipeline::with_denoiser(params, None);
         let mut aec = EchoCancellation::new().unwrap();
-        let mut alignment = Delay::new(AEC_DELAY);
         let len = 11 * RATE;
         let reference: Vec<_> = (0..len)
             .map(|i| {
@@ -466,13 +657,16 @@ mod tests {
             let (processed, levels) = pipeline
                 .process_frame(&microphone, params, measure, |capture| {
                     Some(EchoFrame {
-                        input: alignment.push(*capture),
+                        pending: 0,
+                        alignment: 0,
+                        hint: None,
+                        input: *capture,
                         output: aec.process(far, capture).unwrap(),
                     })
                 })
                 .unwrap();
             if measure {
-                let at = (hop + 1) * HOP - AEC_DELAY;
+                let at = (hop + 1) * HOP;
                 let [input_db, output_db] = levels.stages[0];
                 assert_eq!(input_db, rms(&capture[at - HOP..at]));
                 assert_eq!(output_db, rms(&processed));
@@ -484,12 +678,9 @@ mod tests {
             }
             output.extend(processed);
         }
-        let delay = AEC_DELAY;
         let echo_loss = 10.0
-            * (power(&capture[4 * RATE..6 * RATE])
-                / power(&output[4 * RATE + delay..6 * RATE + delay]))
-            .log10();
-        let cleaned = &output[7 * RATE + delay..10 * RATE + delay];
+            * (power(&capture[4 * RATE..6 * RATE]) / power(&output[4 * RATE..6 * RATE])).log10();
+        let cleaned = &output[7 * RATE..10 * RATE];
         let projected_gain = |original: &[f32]| {
             let projection: f64 = original
                 .iter()

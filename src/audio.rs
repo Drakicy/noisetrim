@@ -347,6 +347,7 @@ struct Meters {
     enabled: AtomicBool,
     output: AtomicU32,
     echo_status: AtomicU32,
+    echo_delay: AtomicU32,
     underruns: AtomicU32,
     input_dropped: AtomicU32,
     output_dropped: AtomicU32,
@@ -362,6 +363,7 @@ impl Meters {
             enabled: AtomicBool::new(true),
             output: AtomicU32::new(FLOOR_DB.to_bits()),
             echo_status: AtomicU32::new(EchoStatus::Unavailable as u32),
+            echo_delay: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
             output_dropped: AtomicU32::new(0),
@@ -566,6 +568,12 @@ impl Session {
         self.echo_status() == EchoStatus::Receiving
     }
 
+    /// Additional AEC buffering in 48 kHz samples at the last processed
+    /// block. Device buffers and the denoiser's own delay are excluded.
+    pub fn echo_delay_samples(&self) -> u32 {
+        self.meters.echo_delay.load(Relaxed)
+    }
+
     pub fn echo_status(&self) -> EchoStatus {
         match self.meters.echo_status.load(Relaxed) {
             v if v == EchoStatus::Receiving as u32 => EchoStatus::Receiving,
@@ -654,6 +662,7 @@ impl Worker {
     fn set_state(&mut self, state: State) {
         if self.state != state {
             if state != State::Running {
+                self.meters.echo_delay.store(0, Relaxed);
                 self.meters
                     .echo_status
                     .store(EchoStatus::Unavailable as u32, Relaxed);
@@ -1343,6 +1352,9 @@ impl Active {
                         })?;
                 self.fill = 0;
                 send(&audio)?;
+                meters
+                    .echo_delay
+                    .store(self.pipeline.echo_delay_samples() as u32, Relaxed);
                 if measure {
                     let _ = telemetry.push(levels);
                 }
@@ -1389,6 +1401,8 @@ macro_rules! pcm_format {
 }
 
 mod echo_reference;
+#[cfg(test)]
+pub(crate) use echo_reference::replay::scheduled_playback;
 
 fn open_capture(
     device: &Device,

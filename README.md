@@ -2,6 +2,8 @@
 
 NoiseTrim cleans up microphone audio in real time on Windows and Linux. It reduces rumble and background noise, cancels speaker echo and lets you adjust the output level. All audio processing runs locally at 48 kHz.
 
+**Testing the new echo canceller?** [Build this branch](#build-and-test) to use the trained 48 kHz model. Select the device driving your speakers, enable **Echo cancellation** and choose **On**. The **Test** monitor bypasses AEC. The downloads below are the earlier 1.5.0 release. [Design and timing](docs/echo-cancellation.md) · [Chat replays and training](scripts/aec/README.md)
+
 [**Download for Windows x64**](https://github.com/Drakicy/noisetrim/releases/download/v1.5.0/noisetrim-1.5.0-windows-x64-portable.zip) · [**Download for Linux x86-64**](https://github.com/Drakicy/noisetrim/releases/download/v1.5.0/noisetrim-1.5.0-linux-x86_64.tar.gz) · [Release notes and checksums](https://github.com/Drakicy/noisetrim/releases/tag/v1.5.0)
 
 ![NoiseTrim on Linux showing live audio and the processing controls](docs/images/noisetrim.png)
@@ -41,6 +43,8 @@ bash scripts/export-audio-videos.sh
 
 ## Performance at 48 kHz
 
+The updated [echo canceller](docs/echo-cancellation.md) adds **0 ms of buffering with on-time playback**. DPDFNet can use its existing 50 ms window to absorb a late reference. See the [voice chat tests](scripts/aec/README.md) to reproduce an interruption, a quick reply or a group call. The release measurements below predate this change.
+
 ### Linux CPU usage
 
 We tested the packaged Linux releases with rumble filtering, echo cancellation and noise reduction enabled. A client recorded the virtual microphone while local speech and a delayed copy of speaker playback fed the input. The output level was 0 dB.
@@ -62,7 +66,7 @@ We tested the packaged Linux releases with rumble filtering, echo cancellation a
 
 We recorded the simulated microphone and NoiseTrim output on two channels of the same PipeWire stream. We matched 40 one-second speech windows per configuration by cross-correlation. These delays include PipeWire buffering. Physical devices and calling apps can add more latency.
 
-### Echo cancellation
+### Echo cancellation in released builds
 
 On 40 speaker-only recordings from the [Microsoft AEC Challenge](https://github.com/microsoft/AEC-Challenge), median echo reduction before DPDFNet rose from **19.7 dB in 1.4.1 to 26.4 dB in 1.5.0**. We measured the second half of each recording. The average AECMOS score for speech and background quality on 40 double-talk recordings stayed about the same after denoising.
 
@@ -112,11 +116,11 @@ flowchart TD
 ```
 
 1. **Rumble filter** applies a second-order Butterworth high-pass filter to the microphone signal with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz. Moving the slider smoothly retunes the filter without delaying audio.
-2. **Echo cancellation** aligns the selected playback mix to the microphone at 48 kHz. A linear adaptive filter removes the predictable echo. A causal recurrent network estimates residual echo suppression in 48 frequency bands and the likelihood of local speech. This stage runs before DPDFNet. NoiseTrim captures WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It tracks the two clocks independently. If playback arrives in late batches, NoiseTrim adapts the microphone delay to match. It keeps the learned echo path through short gaps when the timing stays consistent. If the device goes away, the aligned microphone continues through noise reduction. **Waiting for playback** means the device is open but a reference block is not yet available. **Test** bypasses echo cancellation. [Timing, tests and limitations](docs/echo-cancellation.md)
+2. **Echo cancellation** compares the microphone with the selected speaker playback at 48 kHz. A stereo adaptive filter predicts the room echo. A causal recurrent network estimates residual suppression in 48 frequency bands and detects local speech. NoiseTrim captures WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It tracks the two clocks independently and keeps the learned room response through short gaps when timing stays consistent. **Waiting for playback** means the device is open but a reference block is not yet available. **Test** bypasses echo cancellation. [Timing, tests and limitations](docs/echo-cancellation.md)
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. After a loud sound it recovers faster when the microphone itself has gone quiet. This keeps echo suppression from triggering an extra boost. **Strength** sets the attenuation limit. Turning noise reduction off or setting Strength to 0 dB bypasses the model and its delay. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
 4. **Output level** ranges from **−24 to +24 dB**, defaults to **0 dB**, and is saved between launches. The output stage limits sample peaks to **−1 dBFS**. It uses up to 2 ms of the current block to ease into a peak, then restores the level gradually.
 
-Typical processing delay is **77 ms** with both effects active, **50 ms** with noise reduction alone, **27 ms** with echo cancellation alone and **0 ms** with both off. Echo cancellation normally uses 25 ms for alignment and 2 ms for synthesis. Late loopback can add up to 39 ms of alignment. NoiseTrim crossfades changes in timing over one 10 ms block. Output level and peak protection add no delay. Audio devices and playback buffering can add latency.
+With on-time playback, processing delay is **0 ms** with noise reduction off and **50 ms** with it on, regardless of the echo switch. If a driver repeatedly delivers playback after the echo reaches the microphone, NoiseTrim can hold the microphone to align the two. The total delay is the larger of that hold and the noise reducer's delay. The hold is capped at 65 ms. These figures exclude 10 ms block collection, computation time, host and device buffering, and the calling app.
 
 On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. When supported by the CPU, operating system, and build toolchain, the kernels use 256-bit AVX-VNNI or AVX512-VNNI dot products. The native AVX2 kernels handle other AVX2/FMA CPUs. Machines missing either AVX2 or FMA use the built-in Tract implementation.
 

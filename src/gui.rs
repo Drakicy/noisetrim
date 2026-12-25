@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use noisetrim::{
     audio::{Devices, Dropouts, EchoStatus, Listener, Route, Session, State},
-    dsp::{FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_OUTPUT_GAIN_DB, MIN_OUTPUT_GAIN_DB, Params},
+    dsp::{
+        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_OUTPUT_GAIN_DB, MIN_OUTPUT_GAIN_DB, Params, RATE,
+    },
 };
 
 use crate::{
@@ -779,12 +781,21 @@ impl NoiseTrim {
             .map(Session::echo_status);
         let unavailable = status == Some(EchoStatus::Unavailable);
         let waiting = status == Some(EchoStatus::Waiting);
+        let live;
         let help = if testing {
             TEST_ECHO_HELP
         } else if waiting {
             "The speaker device is open. Echo cancellation will resume when playback reaches NoiseTrim."
         } else if unavailable {
             "The playback reference is unavailable. Switch the microphone off to change the speaker device."
+        } else if let Some(session) = self.session.as_ref()
+            && status == Some(EchoStatus::Receiving)
+        {
+            let delay = echo_delay_ms(session.echo_delay_samples());
+            live = format!(
+                "Echo cancellation adds {delay} of buffering. This excludes noise reduction and device buffers.\n\nSwitch the microphone off to change the speaker device."
+            );
+            &live
         } else if self.session.is_some() {
             "Switch the microphone off to change the speaker device."
         } else {
@@ -1222,6 +1233,15 @@ fn mode_switch(ui: &mut Ui, current: Mode, can_route: bool, can_listen: bool) ->
     )
 }
 
+fn echo_delay_ms(samples: u32) -> String {
+    let ms = f64::from(samples) * 1000. / RATE as f64;
+    if ms.fract() == 0. {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{ms:.2} ms")
+    }
+}
+
 fn level_fraction(db: f32) -> f32 {
     ((db - DISPLAY_FLOOR_DB) / -DISPLAY_FLOOR_DB).clamp(0.0, 1.0)
 }
@@ -1512,6 +1532,14 @@ fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize, height: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_tooltip_distinguishes_one_sample_from_zero() {
+        assert_eq!(echo_delay_ms(0), "0 ms");
+        assert_eq!(echo_delay_ms(1), "0.02 ms");
+        assert_eq!(echo_delay_ms(128), "2.67 ms");
+        assert_eq!(echo_delay_ms(2400), "50 ms");
+    }
 
     #[derive(Default)]
     struct TestStorage(Option<String>);

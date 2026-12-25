@@ -1,15 +1,12 @@
-use std::{ffi::c_char, io::Read, ptr::NonNull, sync::OnceLock};
+use std::{ffi::c_char, io::Read, ptr::NonNull};
 
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
-use ring::digest::{self, SHA256};
 
-use super::{HOP, RATE, SPECTRUM_SIZE, onnx_model};
+use super::{HOP, RATE, SPECTRUM_SIZE, graph_matches, hash};
 
 const MODEL_ID: i32 = 2;
-const MODEL_HASH: &str = "7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b";
 const WEIGHTS_HASH: &str = "cb7248b8fccbff7b32f254ec2ed0061e604514b2ccd98d997cd081a876424e7b";
-static MODEL_MATCHES_WEIGHTS: OnceLock<bool> = OnceLock::new();
 
 #[repr(C)]
 struct ContextHandle {
@@ -68,13 +65,7 @@ impl NativeModel {
                 && info.state_floats > 0,
             "Unexpected native DPDFNet-2 model dimensions"
         );
-        if MODEL_MATCHES_WEIGHTS.get().is_none() {
-            let _ = MODEL_MATCHES_WEIGHTS.set(hash(onnx_model()?)? == MODEL_HASH);
-        }
-        ensure!(
-            MODEL_MATCHES_WEIGHTS.get() == Some(&true),
-            "Native weights target a different model"
-        );
+        ensure!(graph_matches()?, "Native weights target a different model");
         let weights = read_weights(info.weight_floats)?;
         let mut native_seeds = vec![0.0; info.state_floats];
         // Both buffers were allocated using the lengths from the native metadata.
@@ -153,21 +144,4 @@ fn read_weights(count: usize) -> Result<Vec<f32>> {
         "Check native DPDFNet-2 weights"
     );
     Ok(weights)
-}
-
-fn hash(mut source: impl Read) -> Result<String> {
-    let mut digest = digest::Context::new(&SHA256);
-    let mut buffer = [0; 32 * 1024];
-    loop {
-        let count = source.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(digest
-                .finish()
-                .as_ref()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect());
-        }
-        digest.update(&buffer[..count]);
-    }
 }

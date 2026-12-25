@@ -1,0 +1,8 @@
+# Python 3.11+. Install torch separately for training only (see README).
+numpy==2.3.5
+scipy==1.17.0
+soundfile==0.14.0
+pystoi==0.4.1
+# Only needed to run Microsoft's optional AECMOS estimator.
+onnxruntime==1.32.0
+librosa==1.0.1

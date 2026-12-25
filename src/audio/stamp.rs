@@ -8,6 +8,7 @@ use rtrb::Consumer;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Sample {
     pub value: f32,
+    pub side: f32,
     start: Instant,
     offset: u32,
 }
@@ -16,6 +17,7 @@ impl Sample {
     pub fn new(value: f32, start: Instant, offset: usize) -> Self {
         Self {
             value,
+            side: 0.,
             start,
             offset: offset as u32,
         }
@@ -104,6 +106,15 @@ pub(super) fn read(
     values: &mut [f32],
     rate: usize,
 ) -> Result<Instant> {
+    read_channels(queue, values, None, rate)
+}
+
+pub(super) fn read_channels(
+    queue: &mut Consumer<Sample>,
+    values: &mut [f32],
+    side: Option<&mut [f32]>,
+    rate: usize,
+) -> Result<Instant> {
     let chunk = queue.read_chunk(values.len())?;
     let (a, b) = chunk.as_slices();
     let mut samples = a.iter().chain(b);
@@ -112,6 +123,11 @@ pub(super) fn read(
         .next()
         .expect("nonempty audio block")
         .time(rate);
+    if let Some(side) = side {
+        for (out, sample) in side.iter_mut().zip(samples.clone()) {
+            *out = sample.side;
+        }
+    }
     for (out, sample) in values.iter_mut().zip(&mut samples) {
         *out = sample.value;
     }

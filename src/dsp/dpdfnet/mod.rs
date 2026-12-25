@@ -7,6 +7,9 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex
 use tract_onnx::prelude::*;
 
 use super::{Frame, HOP, RATE, mean_power};
+mod history;
+mod preview;
+pub(crate) use history::History;
 
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
@@ -71,6 +74,37 @@ fn onnx_model() -> Result<impl Read> {
     Ok(include_bytes!("dpdfnet2_48khz_hr.onnx").as_slice())
 }
 
+const MODEL_HASH: &str = "7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b";
+
+fn graph_matches() -> Result<bool> {
+    use std::sync::OnceLock;
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    if let Some(&known) = KNOWN.get() {
+        return Ok(known);
+    }
+    let known = hash(onnx_model()?)? == MODEL_HASH;
+    let _ = KNOWN.set(known);
+    Ok(known)
+}
+
+fn hash(mut source: impl Read) -> Result<String> {
+    use ring::digest::{self, SHA256};
+    let mut digest = digest::Context::new(&SHA256);
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(digest
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect());
+        }
+        digest.update(&buffer[..count]);
+    }
+}
+
 enum Model {
     Tract(Box<TypedRunnableModel<TypedModel>>),
     #[cfg(all(
@@ -113,8 +147,10 @@ impl Model {
 pub(crate) struct Denoiser {
     model: Arc<Model>,
     initial_state: Arc<[f32]>,
-    state: Vec<f32>,
-    next_state: Vec<f32>,
+    steps: preview::Steps,
+    corrected: bool,
+    pending: usize,
+    preview_gain: f32,
     analysis: Arc<dyn RealToComplex<f32>>,
     synthesis: Arc<dyn ComplexToReal<f32>>,
     scratch: Vec<Complex32>,
@@ -122,13 +158,15 @@ pub(crate) struct Denoiser {
     input_history: Frame,
     overlap: Frame,
     input_level: InputLevel,
-    inverse_gain: [f32; DELAY_HOPS],
+    inverse_gain: [f32; DELAY_HOPS + 1],
+    recovery: super::echo::Recovery,
+    #[cfg(test)]
+    pub(crate) trace: Option<Trace>,
 }
 
 impl Denoiser {
     pub(crate) fn new() -> Result<Self> {
         let (model, initial) = Self::prepare_model()?;
-        let state_size = initial.len();
         let mut planner = RealFftPlanner::<f32>::new();
         let analysis = planner.plan_fft_forward(WINDOW);
         let synthesis = planner.plan_fft_inverse(WINDOW);
@@ -140,8 +178,10 @@ impl Denoiser {
         });
         Ok(Self {
             model: Arc::new(model),
-            state: initial.clone(),
-            next_state: vec![0.0; state_size],
+            steps: preview::Steps::new(&initial, graph_matches()?),
+            corrected: false,
+            pending: 0,
+            preview_gain: 1.,
             initial_state: initial.into(),
             analysis,
             synthesis,
@@ -150,7 +190,10 @@ impl Denoiser {
             input_history: [0.0; HOP],
             overlap: [0.0; HOP],
             input_level: InputLevel::default(),
-            inverse_gain: [1.0; DELAY_HOPS],
+            inverse_gain: [1.0; DELAY_HOPS + 1],
+            recovery: super::echo::Recovery::new(),
+            #[cfg(test)]
+            trace: None,
         })
     }
 
@@ -163,6 +206,10 @@ impl Denoiser {
             let (model, initial) = native::NativeModel::new()?;
             return Ok((Model::Native(std::sync::Mutex::new(model)), initial));
         }
+        Self::prepare_tract()
+    }
+
+    fn prepare_tract() -> Result<(Model, Vec<f32>)> {
         let onnx = tract_onnx::onnx();
         let (proto, initial) = Self::read_onnx(&onnx)?;
         let model = onnx
@@ -213,46 +260,50 @@ impl Denoiser {
         Ok((proto, initial))
     }
 
+    #[cfg(test)]
+    pub(super) fn set_recovery_weights(&mut self, weights: &[u8]) -> Result<()> {
+        self.recovery.set_test_weights(weights)
+    }
+
     pub(super) fn reset(&mut self) {
-        self.state.copy_from_slice(&self.initial_state);
+        self.steps.reset(&self.initial_state);
+        self.corrected = false;
         self.input_history.fill(0.0);
+        self.pending = 0;
+        self.preview_gain = 1.;
         self.overlap.fill(0.0);
         self.input_level = InputLevel::default();
         self.inverse_gain.fill(1.0);
+        self.recovery.reset();
     }
 
-    pub(super) fn process(
-        &mut self,
-        input: &Frame,
-        before_echo: Option<&Frame>,
-        output: &mut Frame,
-    ) -> Result<()> {
-        let gain = self.input_level.gain(input, before_echo);
-        let mut samples = [0.0; WINDOW];
-        let (previous, current) = samples.split_at_mut(HOP);
+    fn analyze(&mut self, last: &mut Frame, input: &Frame, gain: f32) -> Result<[Complex32; BINS]> {
+        let mut samples = [0.; WINDOW];
         for i in 0..HOP {
-            previous[i] = self.input_history[i] * self.window[i];
-            let normalized = input[i] * gain;
-            self.input_history[i] = normalized;
-            current[i] = normalized * self.window[HOP + i];
+            samples[i] = last[i] * self.window[i];
+            last[i] = input[i] * gain;
+            samples[i + HOP] = last[i] * self.window[i + HOP];
         }
-
         let mut spectrum = [Complex32::default(); BINS];
         self.analysis
             .process_with_scratch(&mut samples, &mut spectrum, &mut self.scratch)?;
-        let packed: [f32; SPECTRUM_SIZE] = std::array::from_fn(|i| {
+        Ok(spectrum)
+    }
+
+    fn pack(spectrum: &[Complex32; BINS]) -> [f32; SPECTRUM_SIZE] {
+        std::array::from_fn(|i| {
             if i % 2 == 0 {
                 spectrum[i / 2].re
             } else {
                 spectrum[i / 2].im
             }
-        });
-        let mut enhanced = [0.0; SPECTRUM_SIZE];
-        self.model
-            .run(&packed, &self.state, &mut enhanced, &mut self.next_state)
-            .context("Run DPDFNet-2")?;
-        std::mem::swap(&mut self.state, &mut self.next_state);
-        for (bin, &[real, imaginary]) in spectrum.iter_mut().zip(enhanced.as_chunks::<2>().0) {
+        })
+    }
+
+    fn inverse(&mut self, input: &[f32; SPECTRUM_SIZE]) -> Result<[f32; WINDOW]> {
+        let mut samples = [0.; WINDOW];
+        let mut spectrum = [Complex32::default(); BINS];
+        for (bin, &[real, imaginary]) in spectrum.iter_mut().zip(input.as_chunks::<2>().0) {
             *bin = Complex32::new(real, imaginary);
         }
         // A real inverse FFT uses only the real parts at DC and Nyquist.
@@ -261,14 +312,138 @@ impl Denoiser {
         self.synthesis
             .process_with_scratch(&mut spectrum, &mut samples, &mut self.scratch)?;
 
-        let inverse = self.inverse_gain[0] / WINDOW as f32;
-        self.inverse_gain.rotate_left(1);
-        self.inverse_gain[DELAY_HOPS - 1] = gain.recip();
+        Ok(samples)
+    }
+
+    pub(super) fn process(
+        &mut self,
+        history: &History,
+        alignment: usize,
+        output: &mut Frame,
+    ) -> Result<()> {
+        let extra = alignment.saturating_sub(DELAY_HOPS * HOP);
+        let requested = alignment.div_ceil(HOP).min(DELAY_HOPS);
+        let advance = requested.min(self.pending + 1);
+        // Consume each captured block just once. Increasing the hold leaves
+        // the committed state untouched until the microphone catches up.
+        // On release, process the waiting blocks in chronological order.
+        let mut last = self.input_history;
+        for block in (advance..=self.pending).rev() {
+            let age = extra + block * HOP;
+            let input = history.cleaned(age);
+            let mic = history.microphone(age);
+            let hint = history.speech(age);
+            let gain = self.input_level.gain(input, Some(mic));
+            let spectrum = self.analyze(&mut last, input, gain)?;
+            let packed = Self::pack(&spectrum);
+            self.steps.commit(&self.model, &packed)?;
+            self.corrected = input != mic;
+            self.inverse_gain.rotate_left(1);
+            self.inverse_gain[DELAY_HOPS] = gain.recip();
+            let power = mean_power(mic);
+            self.preview_gain = ((mean_power(input) + 1e-10) / (power + 1e-10))
+                .sqrt()
+                .min(1.);
+            self.recovery.push(spectrum, hint, power * gain * gain);
+            #[cfg(test)]
+            if let Some(trace) = &mut self.trace {
+                trace.input.extend([gain, power]);
+                if let Some(x) = hint {
+                    trace.input.extend([x.probability, x.quality]);
+                    trace.input.extend(&x.gains);
+                } else {
+                    trace.input.push(-1.);
+                    trace.input.extend([0.; 49]);
+                }
+                trace.input.extend(&packed);
+            }
+        }
+        self.input_history = last;
+        self.pending = advance;
+
+        #[cfg(test)]
+        let recover = self.trace.is_none();
+        #[cfg(not(test))]
+        let recover = true;
+        let mut last_gain = 1.;
+        // Only use samples already captured as provisional future context.
+        // Commit neither their level estimates nor the provisional RNN state.
+        let skip = self.steps.shortcut(advance, self.corrected);
+        let count = advance - skip;
+        let mut level = self.input_level.clone();
+        for (i, block) in (skip..advance).rev().enumerate() {
+            let source = history.microphone(extra + block * HOP);
+            let preview = source.map(|x| x * self.preview_gain);
+            let gain = level.gain(&preview, Some(source));
+            let spec = self.analyze(&mut last, &preview, gain)?;
+            self.steps.predict(&self.model, &Self::pack(&spec), i)?;
+        }
+        self.steps.trim(count);
+        if advance == DELAY_HOPS {
+            // The oldest frame was only provisional last time. It now
+            // has a real AEC result. Reconstruct the second half of its
+            // window before overlap-adding the next one.
+            let mut previous = self.steps.output(advance - 1, skip.saturating_sub(1));
+            if recover {
+                last_gain = self.recovery.apply(DELAY_HOPS - 1, &mut previous);
+            }
+            let samples = self.inverse(&previous)?;
+            for (i, dst) in self.overlap.iter_mut().enumerate() {
+                *dst = samples[HOP + i] * self.window[HOP + i];
+            }
+        }
+        let mut enhanced = self.steps.output(advance, skip);
+        #[cfg(test)]
+        if let Some(trace) = &mut self.trace {
+            trace.output.extend([extra as f32, advance as f32]);
+            trace.output.extend(&enhanced);
+        }
+        if recover && advance < DELAY_HOPS {
+            self.recovery.apply(advance, &mut enhanced);
+        } else if last_gain != 1. {
+            // At maximum hold only the preceding window has a committed
+            // AEC result. Use its gain on both halves of this output hop.
+            for x in &mut enhanced {
+                *x *= last_gain;
+            }
+        }
+        let samples = self.inverse(&enhanced)?;
+        let inverse = self.inverse_gain[advance] / WINDOW as f32;
         for (i, sample) in output.iter_mut().enumerate() {
             *sample = (samples[i] * self.window[i] + self.overlap[i]) * inverse;
             self.overlap[i] = samples[HOP + i] * self.window[HOP + i];
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Trace {
+    input: Vec<f32>,
+    output: Vec<f32>,
+}
+
+#[cfg(test)]
+impl Trace {
+    pub(crate) fn interleaved(mut self) -> Vec<f32> {
+        const PRE: usize = 52 + SPECTRUM_SIZE;
+        const POST: usize = 2 + SPECTRUM_SIZE;
+        let n = self.output.len() / POST;
+        self.input.resize(n * PRE, 0.);
+        let mut stream = Vec::with_capacity(n * (PRE + POST));
+        for (x, y) in self
+            .input
+            .as_chunks::<PRE>()
+            .0
+            .iter()
+            .zip(self.output.as_chunks::<POST>().0)
+        {
+            stream.extend_from_slice(&y[..2]);
+            stream.extend_from_slice(x);
+            stream.extend_from_slice(&y[2..]);
+        }
+        stream
     }
 }
 
@@ -318,8 +493,10 @@ fn selects_native_dpdfnet_on_compatible_cpus() -> Result<()> {
         );
     } else {
         let mut output = [0.0; HOP];
+        let mut history = History::new();
         for _ in 0..=DELAY_HOPS {
-            model.process(&[0.01; HOP], None, &mut output)?;
+            history.push(&[0.01; HOP], None);
+            model.process(&history, 0, &mut output)?;
         }
         assert!(output.iter().all(|sample| sample.is_finite()));
         assert!(output.iter().any(|sample| *sample != 0.0));

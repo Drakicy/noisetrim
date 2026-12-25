@@ -11,6 +11,7 @@ pub(crate) use dpdfnet::Denoiser;
 
 pub const RATE: usize = 48_000;
 pub const HOP: usize = 480;
+pub(crate) const MAX_ECHO_HOLD: usize = RATE * 65 / 1000;
 pub const DELAY_SAMPLES: usize = dpdfnet::DELAY_HOPS * HOP;
 pub const FLOOR_DB: f32 = -100.0;
 pub const FULL_ATTENUATION_DB: i32 = 100;
@@ -125,6 +126,18 @@ pub(crate) struct EchoFrame {
     /// The delay-matched microphone frame before echo subtraction.
     pub(crate) input: Frame,
     pub(crate) output: Frame,
+    pub(crate) hint: Option<echo::Speech>,
+    pub(crate) alignment: usize,
+    /// Keep a late but active monitor inside the denoiser's existing
+    /// context even while its speakers are muted. This protects the
+    /// first returning echo without delaying the standalone AEC tap.
+    pub(crate) pending: usize,
+}
+
+/// DPDFNet normally buffers four more spectra and one synthesis hop.
+/// Use that time for late playback before adding any extra delay.
+pub(crate) fn denoiser_delay(alignment: usize) -> usize {
+    DELAY_SAMPLES.saturating_sub(alignment)
 }
 
 pub fn rms(samples: &[f32]) -> f32 {
@@ -161,14 +174,30 @@ impl Delay {
 
     /// Read a past block without advancing the write position. Both ends of
     /// a delay change must refer to the same point on the microphone clock.
-    pub(crate) fn tap(&self, delay: usize) -> Frame {
+    pub(crate) fn tap(&self, delay: usize, current: &Frame) -> Frame {
         let len = self.samples.len();
-        assert!((HOP..=len).contains(&delay));
+        assert!(delay <= len);
+        if delay == 0 {
+            return *current;
+        }
         let start = (self.next + len - delay) % len;
-        let first = HOP.min(len - start);
+        let stored = delay.min(HOP);
+        let first = stored.min(len - start);
         let mut frame = [0.; HOP];
         frame[..first].copy_from_slice(&self.samples[start..start + first]);
-        frame[first..].copy_from_slice(&self.samples[..HOP - first]);
+        frame[first..stored].copy_from_slice(&self.samples[..stored - first]);
+        frame[stored..].copy_from_slice(&current[..HOP - stored]);
+        frame
+    }
+
+    /// Use the same change of tap for both the microphone and the clean
+    /// speech track used to supervise it in offline training.
+    pub(crate) fn advance(&mut self, input: &Frame, previous: usize, delay: usize) -> Frame {
+        let mut frame = self.tap(delay, input);
+        if delay != previous {
+            blend(&self.tap(previous, input), &mut frame, &mut 0., 1.);
+        }
+        self.push(*input);
         frame
     }
 
@@ -192,7 +221,8 @@ impl Delay {
 pub struct Pipeline {
     high_pass: HighPass,
     high_pass_mix: f32,
-    dry_delay: Delay,
+    history: dpdfnet::History,
+    echo_delay: usize,
     denoiser: Option<Box<Denoiser>>,
     denoiser_mix: f32,
     denoiser_delay_mix: f32,
@@ -215,13 +245,27 @@ impl Pipeline {
         Self {
             high_pass: HighPass::new(params.cutoff),
             high_pass_mix: f32::from(params.high_pass),
-            dry_delay: Delay::new(DELAY_SAMPLES),
+            history: dpdfnet::History::new(),
+            echo_delay: 0,
             denoiser,
             denoiser_mix: 0.0,
             denoiser_delay_mix: f32::from(denoise),
             denoiser_warmup: dpdfnet::DELAY_HOPS,
             output_gain: OutputGain::new(params.output_gain_db),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spectrum_trace(&mut self) -> &mut Option<dpdfnet::Trace> {
+        &mut self.denoiser.as_mut().unwrap().trace
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recovery_weights(&mut self, weights: &[u8]) -> Result<()> {
+        self.denoiser
+            .as_mut()
+            .expect("offline denoiser")
+            .set_recovery_weights(weights)
     }
 
     pub(crate) fn set_denoiser(&mut self, denoiser: Box<Denoiser>) {
@@ -232,7 +276,8 @@ impl Pipeline {
     /// rebuilding the model or changing the user's controls.
     pub(crate) fn clear_history(&mut self) {
         self.high_pass.clear();
-        self.dry_delay.clear();
+        self.history.clear();
+        self.echo_delay = 0;
         if let Some(model) = &mut self.denoiser {
             model.reset();
         }
@@ -248,6 +293,11 @@ impl Pipeline {
         } else {
             0
         }
+    }
+
+    /// Extra buffering at the output, after sharing DPDFNet's delay.
+    pub(crate) fn echo_delay_samples(&self) -> usize {
+        self.echo_delay
     }
 
     pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
@@ -274,8 +324,9 @@ impl Pipeline {
 
         let canceled = cancel_echo(&filtered);
         let cleaned = canceled.as_ref().map_or(&filtered, |frame| &frame.output);
-        // Keep recent audio available for the one-hop transition into the delayed path.
-        let dry = self.dry_delay.push(*cleaned);
+        let alignment = canceled.as_ref().map_or(0, |f| f.pending);
+        self.history.push(&filtered, canceled.as_ref());
+        let dry = *self.history.cleaned(alignment + denoiser_delay(alignment));
         let mut denoised = dry;
         let denoise = params.denoise_enabled() && self.denoiser.is_some();
         if (denoise || self.denoiser_mix > 0.0)
@@ -284,8 +335,7 @@ impl Pipeline {
             if self.denoiser_warmup == DENOISER_RESTART_HOPS {
                 denoiser.reset();
             }
-            let before_echo = canceled.as_ref().map(|frame| &frame.input);
-            denoiser.process(cleaned, before_echo, &mut denoised)?;
+            denoiser.process(&self.history, alignment, &mut denoised)?;
             let target = if !denoise || self.denoiser_warmup != 0 {
                 0.0
             } else if params.attenuation == FULL_ATTENUATION_DB {
@@ -307,6 +357,11 @@ impl Pipeline {
             &mut self.denoiser_delay_mix,
             target_delay_mix,
         );
+        // The active tap can be dry while the history still tracks an
+        // old speaker path. Report the output delay for the new settings.
+        self.echo_delay = canceled.as_ref().map_or(0, |frame| {
+            frame.alignment.saturating_sub(self.delay_samples())
+        });
         let output = self.output_gain.apply(denoised, params.output_gain_db);
 
         let levels = if measure {
@@ -348,6 +403,45 @@ pub(crate) fn blend(dry: &Frame, wet: &mut Frame, mix: &mut f32, target: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn echo_meter_counts_only_extra_output_buffering() -> Result<()> {
+        let frame = [0.; HOP];
+        let mut path = Pipeline::new(Params::default())?;
+        for (denoise, held, pending, extra) in [
+            (true, 0, 0, 0),
+            (true, 0, DELAY_SAMPLES, 0),
+            (true, DELAY_SAMPLES, DELAY_SAMPLES, 0),
+            (true, DELAY_SAMPLES + 1, DELAY_SAMPLES + 1, 1),
+            (
+                true,
+                MAX_ECHO_HOLD,
+                MAX_ECHO_HOLD,
+                MAX_ECHO_HOLD - DELAY_SAMPLES,
+            ),
+            (false, HOP + 7, HOP + 7, HOP + 7),
+            (false, 0, HOP, 0),
+        ] {
+            let params = Params {
+                echo_cancel: true,
+                denoise,
+                ..Params::default()
+            };
+            path.process_frame(&frame, params, false, |_| {
+                Some(EchoFrame {
+                    input: frame,
+                    output: frame,
+                    alignment: held,
+                    pending,
+                    hint: None,
+                })
+            })?;
+            assert_eq!(path.echo_delay_samples(), extra);
+        }
+        path.clear_history();
+        assert_eq!(path.echo_delay_samples(), 0);
+        Ok(())
+    }
 
     #[test]
     fn clearing_history_after_a_stall_matches_a_fresh_capture() -> Result<()> {
@@ -402,6 +496,9 @@ mod tests {
                 echo_input_db = rms(filtered);
                 expected = filtered.map(|sample| sample * 0.5);
                 Some(EchoFrame {
+                    pending: 0,
+                    alignment: 0,
+                    hint: None,
                     input: *filtered,
                     output: expected,
                 })
