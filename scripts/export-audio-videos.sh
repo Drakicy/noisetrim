@@ -5,7 +5,8 @@ audio_dir=${1:-target/audio-examples}
 fonts=/usr/share/fonts/truetype/dejavu
 heading="fontfile=$fonts/DejaVuSans-Bold.ttf:fontsize=31:x=32:y=40"
 
-while read -r fixture name title; do
+render_comparison() {
+    local fixture=$1 name=$2 title=$3
     before="$audio_dir/$fixture-before.wav"
     after="$audio_dir/$fixture-after.wav"
     before_duration=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$before")
@@ -23,8 +24,11 @@ while read -r fixture name title; do
         " \
         -map '[video]' -map '[audio]' -c:v libx264 -threads:v 2 -preset fast -crf 21 \
         -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart "$audio_dir/$name-before-after.mp4"
-done <<'RECORDINGS'
-p232_005 bus Bus
-p226_008 cafeteria Cafeteria
-p226_042 traffic Traffic
-RECORDINGS
+}
+
+render_comparison p232_005 bus Bus
+render_comparison p226_008 cafeteria Cafeteria
+render_comparison p226_042 traffic Traffic
+if [[ -f "$audio_dir/echo-before.wav" ]]; then
+    render_comparison echo echo "Speaker echo and a local reply"
+fi

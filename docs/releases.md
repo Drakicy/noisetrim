@@ -9,10 +9,10 @@ The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It n
 Download the archive and checksum from the corresponding GitHub release. Run these commands in the directory containing both downloads.
 
 ```bash
-sha256sum -c noisetrim-1.5.0-linux-x86_64.tar.gz.sha256
-tar -xzf noisetrim-1.5.0-linux-x86_64.tar.gz
+sha256sum -c noisetrim-1.6.0-linux-x86_64.tar.gz.sha256
+tar -xzf noisetrim-1.6.0-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local"
-cp -a noisetrim-1.5.0-linux-x86_64/. "$HOME/.local/"
+cp -a noisetrim-1.6.0-linux-x86_64/. "$HOME/.local/"
 "$HOME/.local/bin/noisetrim"
 ```
 
@@ -45,7 +45,7 @@ windows/build-portable.ps1
 
 The build workflows use GitHub-hosted runners and GitHub’s built-in workflow token. GitHub Actions sets `GITHUB_REPOSITORY` to the repository that builds the app. NoiseTrim uses that repository for update checks and downloads. For local builds it defaults to `Drakicy/NoiseTrim`. Set `GITHUB_REPOSITORY` to `OWNER/REPOSITORY` before building locally for a different repository.
 
-To upgrade from 1.4.1, use **Check now** and **Update now** once when you have finished recording. Starting in 1.5.0, **Update automatically** uses your existing preference. If you disabled automatic checks, updates remain manual.
+To upgrade from 1.4.1, use **Check now** and **Update now** once when you have finished recording. Starting in 1.5.0, **Update automatically** uses your existing preference. If you disabled automatic checks, updates remain manual. In 1.6.0 and later, look beside **Check now** for the installed version. You can also hover over **Update automatically** while a download or error message is showing.
 
 NoiseTrim checks at launch and every 24 hours while running. It downloads the newest compatible stable release, verifies its SHA-256 checksum and prepares the files in the installation folder. This requires write access. Both automatic and manual updates restart immediately when the app is **Off** or **Waiting for listener**. If audio is active, NoiseTrim waits for it to stop and checks the listener again before restarting. A hidden app returns to the tray. **Cancel** discards a queued update. A fully closed app checks next time you open it.
 

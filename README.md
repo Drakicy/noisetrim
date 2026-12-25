@@ -2,29 +2,32 @@
 
 NoiseTrim cleans up microphone audio in real time on Windows and Linux. It reduces rumble and background noise, cancels speaker echo and lets you adjust the output level. All audio processing runs locally at 48 kHz.
 
-**Testing the new echo canceller?** [Build this branch](#build-and-test) to use the trained 48 kHz model. Select the device driving your speakers, enable **Echo cancellation** and choose **On**. The **Test** monitor bypasses AEC. The downloads below are the earlier 1.5.0 release. [Design and timing](docs/echo-cancellation.md) · [Chat replays and training](scripts/aec/README.md)
-
-[**Download for Windows x64**](https://github.com/Drakicy/noisetrim/releases/download/v1.5.0/noisetrim-1.5.0-windows-x64-portable.zip) · [**Download for Linux x86-64**](https://github.com/Drakicy/noisetrim/releases/download/v1.5.0/noisetrim-1.5.0-linux-x86_64.tar.gz) · [Release notes and checksums](https://github.com/Drakicy/noisetrim/releases/tag/v1.5.0)
+[**Download for Windows x64**](https://github.com/Drakicy/noisetrim/releases/download/v1.6.0/noisetrim-1.6.0-windows-x64-portable.zip) · [**Download for Linux x86-64**](https://github.com/Drakicy/noisetrim/releases/download/v1.6.0/noisetrim-1.6.0-linux-x86_64.tar.gz) · [Release notes and checksums](https://github.com/Drakicy/noisetrim/releases/tag/v1.6.0)
 
 ![NoiseTrim on Linux showing live audio and the processing controls](docs/images/noisetrim.png)
 
-## What's new in 1.5.0
+## What's new in 1.6.0
 
-- **Automatic updates** download and verify in the background. NoiseTrim restarts as soon as it is **Off** or **Waiting for listener**. An active recording or **Test** delays installation. A hidden app returns to the tray.
-- **Echo cancellation** adjusts when the speaker signal arrives late and keeps the learned room response through short gaps. This helps preserve quiet speech when you and the remote speaker talk at the same time.
-- **Noise reduction** recovers quiet speech sooner after a loud sound and clears stale audio after a long capture interruption.
-- **Rumble filter** changes are smoother. **Output level** eases into peaks within the current block without adding latency.
+- **Clearer replies on speakers.** The new 48 kHz echo canceller tracks stereo playback and uses two small neural networks to reduce echo and preserve your voice when people talk over each other. [Listen to a reply](#audio-examples) · [See the results](#performance-at-48-khz)
+- **Less buffering.** With on-time playback, echo cancellation adds **0 ms**. With noise reduction on, the two stages share a 50 ms delay. Hover over **Speaker device** during playback to see the extra buffering on your device.
+- **Version beside Check now.** The update row shows the installed version, confirms when it’s current and shows both versions when an update is available.
+
+**Using speakers for a call?** With NoiseTrim **Off**, choose the device playing the call under **Speaker device**. Enable **Echo cancellation** and **Noise reduction**, then switch to **On**. To hear the result, record the output in a second app. **Test** bypasses echo cancellation. If your headphones keep playback out of the microphone, leave echo cancellation off.
 
 ## Install or update
 
 - **Windows x64** · Extract the portable ZIP into a writable folder and run `noisetrim.exe` on Windows 10 build 19041 or newer. Keep the [three model files](docs/releases.md#windows-model-files) in `resources` next to the executable. Settings are saved next to it in `noisetrim.ron`.
 - **Linux x86-64** · Extract the archive and run `bin/noisetrim` from the extracted folder. The package targets glibc 2.39 or newer. See the [installation guide](docs/releases.md#linux-x86-64) for dependencies and checksum verification.
 
-**Upgrading from 1.4.1?** Finish recording, then click **Check now** and **Update now** once. On Windows, the in-app updater in 1.3.1 through 1.4.0 installs 1.4.1 first. In 1.5.0, **Update automatically** follows your previous automatic check setting. With automatic updates enabled, a fully closed app checks the next time it starts.
+**Already installed?** With automatic updates on, NoiseTrim 1.5.0 downloads and verifies the update in the background. It waits until the microphone is **Off** or **Waiting for listener** before restarting. For manual updates or version 1.4.1, finish recording and use **Check now** and **Update now**. On Windows, versions 1.3.1 through 1.4.0 install 1.4.1 first.
 
 ## Audio examples
 
-These recordings use NoiseTrim 1.5.0 with the default rumble filter and noise reduction. Echo cancellation is off in these examples. Each comparison plays the original followed by the cleaned signal, with the processing delay trimmed.
+**Speaker echo during a reply** · [Before and after](docs/audio/echo-before-after.mp4) · [Microphone WAV](docs/audio/echo-before.wav) · [NoiseTrim WAV](docs/audio/echo-after.wav)
+
+The first voice is coming from the speakers. A second person speaks into the microphone about 3.6 seconds in. Listen for that second voice in the processed half. The quiet opening is intentional. This example uses a simulated room, a 48 kHz playback reference and NoiseTrim 1.6.0 with echo cancellation and noise reduction on.
+
+The three examples below use the default rumble filter and noise reduction with echo cancellation off. Each comparison plays the original followed by the cleaned signal at the same gain, with the processing delay trimmed.
 
 | Background | Dataset SNR | Comparison | Original WAV | Processed WAV |
 | --- | ---: | --- | --- | --- |
@@ -34,16 +37,40 @@ These recordings use NoiseTrim 1.5.0 with the default rumble filter and noise re
 
 The recordings are from Cassia Valentini-Botinhao's noisy speech database and are licensed under CC BY 4.0. [Recording sources and license](tests/fixtures/SOURCES.md)
 
-The Linux CI job publishes the WAV pairs and MP4 comparisons in the `noisetrim-audio-examples` artifact. To regenerate the examples locally with FFmpeg and the DejaVu Sans fonts installed, run
+Linux CI publishes the three background noise examples in the `noisetrim-audio-examples` artifact. To regenerate all four examples locally, install FFmpeg, the DejaVu Sans fonts and the [Python dependencies for the echo replay](scripts/aec/README.md#listen-to-a-call). The examples use recordings already in this repository.
 
 ```sh
 cargo test --release --locked --test stage_quality export_readme_audio_examples -- --ignored --exact
+python scripts/aec/example.py
 bash scripts/export-audio-videos.sh
 ```
 
 ## Performance at 48 kHz
 
-The updated [echo canceller](docs/echo-cancellation.md) adds **0 ms of buffering with on-time playback**. DPDFNet can use its existing 50 ms window to absorb a late reference. See the [voice chat tests](scripts/aec/README.md) to reproduce an interruption, a quick reply or a group call. The release measurements below predate this change.
+### Speaker echo and local replies
+
+We replayed the same audio through 1.5.0 and 1.6.0 with echo cancellation and noise reduction enabled. The speaker-only tests use real microphone and loudspeaker recordings from the [2023 Microsoft AEC Challenge](https://github.com/microsoft/AEC-Challenge). For reply tests, we added a known local voice so we could measure how much of it survived. A 6 dB loss roughly halves the voice amplitude.
+
+| Test | 1.5.0 | 1.6.0 |
+| --- | ---: | ---: |
+| Median playback reduction, second half of 300 recordings | 46.5 dB | 67.7 dB |
+| Median playback reduction, first second of the same recordings | 45.6 dB | 33.6 dB |
+| Replies losing over 6 dB after 3 seconds of playback | 212 of 600 | 104 of 600 |
+| Short replies losing over 6 dB | 97 of 170 | 43 of 170 |
+| Replies losing over 6 dB with two remote talkers | 34 of 136 | 5 of 136 |
+
+**The first second is harder.** Echo can be more audible while the filter learns the room. When a reply started just 300 ms into playback, the first 120 ms of speech lost over 6 dB in 46.8% of trials, up from 39.7%. A notification coinciding with a quiet reply can also soften the first syllable. The speech recognition tests showed no clear improvement in word accuracy.
+
+These are full output results. With noise reduction off, median playback reduction after warm-up changed from 21.4 to 23.1 dB. The 95% interval for that change included zero. [How the tests work](scripts/aec/README.md) · [Model and training](src/dsp/echo/SOURCE.md)
+
+### Buffering and processing time
+
+For on-time 10 ms playback packets, the measured processing delay fell from **27 to 0 ms** with echo cancellation alone and from **77 to 50 ms** with noise reduction enabled. In all 3,254 standard replays, echo cancellation fit within the denoiser’s existing 50 ms delay. Very late playback can require up to 15 ms more. These figures exclude block collection, computation, devices and calling apps. [Timing measurements](docs/echo-cancellation.md#where-the-delay-goes)
+
+On one AMD EPYC 9V74 virtual CPU running Linux, median CPU time per 10 ms block rose from 0.69 to 0.78 ms with both stages on and stereo playback arriving every 10 ms. With 60 ms playback packets it rose from 0.67 to 2.28 ms. Across all timing scenarios, 43 of 61,600 blocks exceeded 10 ms of elapsed time in 1.6.0, compared with 25 in 1.5.0. Hover over the meter beneath **Output level** to check for dropouts on your system.
+
+<details>
+<summary>Earlier Linux measurements through 1.5.0</summary>
 
 ### Linux CPU usage
 
@@ -66,11 +93,7 @@ We tested the packaged Linux releases with rumble filtering, echo cancellation a
 
 We recorded the simulated microphone and NoiseTrim output on two channels of the same PipeWire stream. We matched 40 one-second speech windows per configuration by cross-correlation. These delays include PipeWire buffering. Physical devices and calling apps can add more latency.
 
-### Echo cancellation in released builds
-
-On 40 speaker-only recordings from the [Microsoft AEC Challenge](https://github.com/microsoft/AEC-Challenge), median echo reduction before DPDFNet rose from **19.7 dB in 1.4.1 to 26.4 dB in 1.5.0**. We measured the second half of each recording. The average AECMOS score for speech and background quality on 40 double-talk recordings stayed about the same after denoising.
-
-Late playback packets had the clearest effect on speech intelligibility. In ten simulated rooms with 50 ms batches, the median intelligibility score (STOI) for quiet speech during double-talk rose from **0.321 to 0.841** after noise reduction. STOI estimates intelligibility on a 0–1 scale. [How echo cancellation works and how to test it](docs/echo-cancellation.md)
+</details>
 
 ## Set up your microphone
 
@@ -110,7 +133,7 @@ flowchart TD
     Mic(["Microphone input<br/>48 kHz mono · 10 ms blocks"]) --> Low["Rumble filter<br/>Butterworth"]
     Low --> AEC["Echo cancellation<br/>Adaptive filter + dual-head GRU"]
     Speakers(["Selected speaker playback"]) -. reference .-> AEC
-    AEC --> Denoise["Noise reduction<br/>DPDFNet-2 · 50 ms path"]
+    AEC --> Denoise["Noise reduction<br/>DPDFNet-2 · 50 ms path<br/>Voice level recovery during echo"]
     Denoise --> Gain["Output level<br/>Fixed gain and peak protection"]
     Gain --> Device(["Selected output device"])
 ```
@@ -132,6 +155,7 @@ On Windows, NoiseTrim requests the shortest shared WASAPI period on compatible 4
 
 - **Start with the system** starts NoiseTrim in the system tray when you sign in. If the tray is unavailable, NoiseTrim opens its window.
 - **Update automatically** is on by default. NoiseTrim checks for stable releases at launch and once a day, then downloads and verifies an available update in the background. Your previous update preference carries over.
+- The text beside **Check now** shows the installed version. If a download or error message is showing, hover over the **Update automatically** label to see the version.
 - If NoiseTrim is **Off** or **Waiting for listener**, it installs the verified update immediately and reopens in the same window or tray mode. During a call or **Test**, installation waits. For continuous output, switch to **Off** when you're done.
 - Use **Cancel** to discard a queued update. With automatic updates off, use **Check now** and then **Update now**. The same rules protect active audio.
 - On desktops with a supported system tray, closing the window keeps NoiseTrim running in the tray. Use **Open** to restore the window or **Close** to quit.

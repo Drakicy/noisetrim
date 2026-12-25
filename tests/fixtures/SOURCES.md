@@ -26,3 +26,5 @@ The low-cut test mixes a 30 Hz tone into clean speech and checks that the filter
 The Output level test lowers clean speech to about −34 dBFS RMS, applies +10 dB and checks the level change and peak ceiling. A separate noise reduction test checks that quiet speech recovers after a loud syllable.
 
 The README examples use the original noisy recordings `p232_005`, `p226_008`, and `p226_042`. NoiseTrim's default processing produces the matching `-after.wav` files. The exported clips have the same duration as the originals, with the processing delay trimmed for comparison.
+
+The [speaker echo example](../../scripts/aec/example.py) mixes the clean `p226_008` recording through three simulated speaker paths at 36, 67 and 94 ms. The clean `p257_009` track starts at 3 seconds at half amplitude. We replayed this mixture with the original playback reference in 10 ms packets, with echo cancellation and noise reduction on. The output uses the same gain as the input and compensates for processing delay.
